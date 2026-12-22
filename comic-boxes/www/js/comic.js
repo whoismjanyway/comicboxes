@@ -127,7 +127,7 @@ async function openPdf(blob) {
 async function renderPdfPage(doc, n, targetHeight) {
   const page = await doc.getPage(n + 1);
   const base = page.getViewport({ scale: 1 });
-  const scale = Math.min(4, Math.max(0.5, targetHeight / base.height));
+  const scale = Math.min(8, Math.max(0.05, targetHeight / base.height));
   const vp = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(vp.width);
@@ -137,9 +137,25 @@ async function renderPdfPage(doc, n, targetHeight) {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
   page.cleanup();
-  const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.88));
+  const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.95));
   canvas.width = canvas.height = 0; // free memory early on iOS
   return blob;
+}
+// Draws just one part of a page, at exactly dw by dh pixels, for sharp zooming.
+async function renderPdfRegion(doc, n, [x, y, w], dw, dh) {
+  const page = await doc.getPage(n + 1);
+  const base = page.getViewport({ scale: 1 });
+  const scale = dw / (w * base.width);
+  const viewport = page.getViewport({ scale, offsetX: -x * base.width * scale, offsetY: -y * base.height * scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = dw;
+  canvas.height = dh;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, dw, dh);
+  await page.render({ canvasContext: ctx, canvas, viewport }).promise;
+  page.cleanup();
+  return canvas;
 }
 
 // ---------- opening a stored comic for reading ----------
@@ -151,18 +167,21 @@ export async function openBook(blob, format = 'cbz') {
     // Draw one page at a time: drawing several big pages at once can use too much memory.
     let queue = Promise.resolve();
     let drawn = 0;
+    const inTurn = (draw) => {
+      const job = queue.then(async () => {
+        const out = await draw();
+        if (++drawn % 8 === 0) await doc.cleanup().catch(() => {}); // let pdf.js free cached pictures
+        return out;
+      });
+      queue = job.catch(() => {});
+      return job;
+    };
     return {
       count: doc.numPages,
       preload: 1,
-      page(i) {
-        const job = queue.then(async () => {
-          const out = await renderPdfPage(doc, i, target);
-          if (++drawn % 8 === 0) await doc.cleanup().catch(() => {}); // let pdf.js free cached pictures
-          return out;
-        });
-        queue = job.catch(() => {});
-        return job;
-      },
+      page: (i) => inTurn(() => renderPdfPage(doc, i, target)),
+      thumb: (i, size) => inTurn(() => renderPdfPage(doc, i, size)),
+      region: (i, rect, dw, dh, stale) => inTurn(() => (stale() ? null : renderPdfRegion(doc, i, rect, dw, dh))),
       close: () => doc.close(),
     };
   }
@@ -229,20 +248,23 @@ async function loadImage(blob) {
   }
 }
 
+// Wide enough to look sharp at the largest cover size on a phone's high-resolution screen.
+export const COVER_W = 640;
 export async function makeCover(blob) {
   const img = await loadImage(blob);
-  const w = 400;
+  const w = Math.min(COVER_W, img.naturalWidth || COVER_W);
   const h = Math.round((img.naturalHeight / img.naturalWidth) * w) || 600;
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, w, h);
   // Average color of the masthead area: used for the bag tint and placeholder.
   const d = ctx.getImageData(Math.round(w * 0.1), Math.round(h * 0.03), Math.round(w * 0.8), Math.round(h * 0.12)).data;
   let r = 0, g = 0, b = 0, n = 0;
   for (let i = 0; i < d.length; i += 32) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
   const color = `rgb(${Math.round(r / n)},${Math.round(g / n)},${Math.round(b / n)})`;
-  const cover = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.82));
+  const cover = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.9));
   return { cover, color, ratio: h / w };
 }
 
@@ -420,7 +442,7 @@ async function fromPdf(file) {
       : `${file.name} couldn't be opened. It may be damaged.`);
   }
   try {
-    const first = await renderPdfPage(doc, 0, 900);
+    const first = await renderPdfPage(doc, 0, 1300);
     return finish(file, 'pdf', 'PDF', first, doc.numPages);
   } finally {
     doc.close();

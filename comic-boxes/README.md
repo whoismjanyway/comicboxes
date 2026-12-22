@@ -18,6 +18,8 @@ boxes (for example a *Fantastic Four* box inside a *Marvel* box).
 - **Black or white theme** with the switch at the top. It remembers your choice.
 - Reader with **pinch-to-zoom**, **double-tap zoom**, swipe or tap to turn pages, a page slider,
   **two-page view** on tablets in landscape, and **Manga** (right-to-left) mode.
+- **Sharp pages**: every page is drawn at your screen's exact resolution, and again when you zoom in.
+- **Search** your whole library, see **all pages** of a comic at a glance, and go straight to the **next issue** at the end.
 - **Keep reading** row on the home screen picks up where you stopped.
 - **Settings** page: reorder or hide home sections, sorting, cover size, theme and reader options.
 - Works fully offline. Comics are stored only on the device. Nothing is uploaded anywhere.
@@ -38,6 +40,7 @@ comic-boxes/
     ├── js/importer.js      ← adding files and folders (folders → boxes)
     ├── js/comic.js         ← reading every comic format
     ├── js/reader.js        ← the reader: paging and zoom
+    ├── js/sharp.js, sharp-worker.js  ← drawing pages at the screen's exact resolution
     ├── js/book.js          ← opening books: EPUB, MOBI, FB2, TXT
     ├── js/bookreader.js    ← the book reader: fonts, text size, colors, pages or scroll
     ├── js/db.js            ← on-device storage (IndexedDB)
@@ -271,7 +274,7 @@ Tap the **gear** button at the top. Everything here is saved on the device.
 - **Inside a box:** choose whether the boxes inside it or its issues come first.
 - **Look:** White, Black or Match device theme, and Small / Medium / Large covers.
 - **Sorting:** issues by name, newest added or last read; boxes by name or newest.
-- **Reader:** Manga mode by default, two-page view, tap the edges to turn pages, and keep the
+- **Reader:** page sharpness (Soft, Normal or Extra), Manga mode by default, two-page view, tap the edges to turn pages, and keep the
   screen on while reading.
 - **Library:** see how much space your comics use, mark everything as unread, reset settings,
   or delete everything.
@@ -287,10 +290,13 @@ Tap the **gear** button at the top. Everything here is saved on the device.
 | Double-tap | Zoom in on that spot; double-tap again to zoom back out |
 | Drag (while zoomed) | Move around the page |
 | Page slider | Jump to any page |
+| All-pages button (four squares) | See small pictures of every page and jump to one |
+| Full-screen button | Hide the browser (computers, Android and iPad) |
+| Turn past the last page | Go to the next issue in the box |
 | Two-page button | Two pages side by side (tablets and wide screens, landscape) |
 | **Manga** | Read right to left |
 
-On a computer: arrow keys turn pages, `+` / `-` zoom, `0` resets zoom,
+On a computer: arrow keys turn pages, `+` / `-` zoom, `0` resets zoom, `G` shows all pages, `F` is full screen, `Home` / `End` jump to the first or last page,
 mouse wheel or trackpad pinch zooms, `Esc` goes back.
 
 ### Reading books
@@ -339,6 +345,13 @@ On a computer: arrow keys and space turn pages, `+` / `-` change the text size, 
 Not supported: password-protected archives and PDFs, copy-protected (DRM) books, and AZW3/KF8
 Kindle books (convert those to EPUB, for example with Calibre).
 A badly damaged file is skipped and the app tells you which one.
+
+### If a comic looks blurry
+
+Pages are drawn as sharp as the file allows. Try **Settings → Comic reader → Page sharpness → Extra**.
+If one comic is still soft when others aren't, its scan is low resolution. Covers added with an
+older version are made again when you open the comic, or all at once with
+**Settings → Library → Make older covers sharper**.
 
 ### Very large files on a phone
 

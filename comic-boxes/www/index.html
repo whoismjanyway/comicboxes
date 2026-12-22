@@ -8,6 +8,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Comic Boxes" />
+  <meta name="description" content="A comic and book reader that keeps your library in boxes. Works offline, and everything stays on your device." />
   <title>Comic Boxes</title>
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icons/icon-192.png" />
@@ -60,17 +61,28 @@
   <div id="reader" class="reader" hidden>
     <div class="stage" id="stage">
       <div class="pages" id="pages"></div>
+      <div class="detail" id="detail" aria-hidden="true"></div>
+    </div>
+    <div class="spinner" aria-hidden="true"></div>
+    <div class="end" id="endCard" hidden>
     </div>
     <header class="reader-bar top" id="readerTop">
       <button class="icon-btn" id="closeReader" type="button" aria-label="Back to box">
         <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
       </button>
       <h1 class="reader-title" id="readerTitle"></h1>
+      <button class="icon-btn" id="gridBtn" type="button" aria-label="All pages" aria-expanded="false" aria-controls="pageGrid">
+        <svg viewBox="0 0 24 24"><path d="M4 4h6v7H4zM14 4h6v7h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg>
+      </button>
+      <button class="icon-btn" id="fullBtn" type="button" aria-label="Full screen" aria-pressed="false">
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+      </button>
       <button class="icon-btn" id="spreadBtn" type="button" aria-label="Two-page view" aria-pressed="false">
         <svg viewBox="0 0 24 24"><path d="M3 5h8v14H3zM13 5h8v14h-8z"/></svg>
       </button>
       <button class="icon-btn text-btn" id="dirBtn" type="button" aria-label="Read right to left (manga)" aria-pressed="false">Manga</button>
     </header>
+    <div class="page-grid" id="pageGrid" role="dialog" aria-label="All pages" hidden></div>
     <footer class="reader-bar bottom" id="readerBottom">
       <input type="range" id="pageSlider" min="1" value="1" aria-label="Page" />
       <span class="page-num" id="pageNum"></span>

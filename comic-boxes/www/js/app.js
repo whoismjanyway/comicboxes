@@ -1,6 +1,6 @@
 import * as db from './db.js';
 import { ROOT } from './db.js';
-import { naturalCompare } from './comic.js';
+import { naturalCompare, openBook, makeCover, COVER_W } from './comic.js';
 import { entriesFromFiles, entriesFromDrop, plan, run } from './importer.js';
 import { Reader } from './reader.js';
 import { BookReader } from './bookreader.js';
@@ -96,9 +96,19 @@ let openedFromLibrary = false;
 const closeReader = () => {
   if (openedFromLibrary) { openedFromLibrary = false; history.back(); } else goBox(currentBox);
 };
-const reader = new Reader({ onClose: closeReader });
+const reader = new Reader({
+  onClose: closeReader,
+  // The issue after this one in the same box, by name.
+  findNext: async (comic) => {
+    const list = (await db.byIndex('comics', 'boxId', comic.boxId)).filter((c) => !isBook(c)).sort((a, b) => naturalCompare(a.name, b.name));
+    return list[list.findIndex((c) => c.id === comic.id) + 1] || null;
+  },
+  // Takes this issue's place in the history, so Back still goes to the box.
+  onNext: (comic) => location.replace(`#/read/${encodeURIComponent(comic.id)}`),
+});
 const bookReader = new BookReader({ onClose: closeReader });
-const closeReaders = () => { reader.close(); bookReader.close(); };
+// Resolves once the reading place is saved, so the shelf shows it.
+const closeReaders = () => { bookReader.close(); return Promise.resolve(reader.close()); };
 
 function route() {
   if (location.hash === '#/settings') {
@@ -110,9 +120,8 @@ function route() {
   if (kind === 'read') {
     openReader(decodeURIComponent(id));
   } else {
-    closeReaders();
     currentBox = kind === 'box' ? decodeURIComponent(id) : ROOT;
-    render();
+    closeReaders().then(render);
   }
 }
 window.addEventListener('hashchange', route);
@@ -124,18 +133,81 @@ async function openReader(id) {
   const comic = await db.get('comics', id);
   if (!comic) { goBox(ROOT); return; }
   currentBox = comic.boxId;
-  await db.put('comics', { ...comic, opened: Date.now() });
+  await db.update('comics', id, (c) => ({ ...c, opened: Date.now() }));
   $('library').setAttribute('aria-hidden', 'true');
   const which = isBook(comic) ? bookReader : reader;
   (which === reader ? bookReader : reader).close();
   try {
     await which.open(comic);
+    if (which === reader) setTimeout(() => { if (reader.isOpen && reader.comic?.id === id) sharperCover(comic, reader.archive); }, 2500);
   } catch (e) {
     console.error(e);
     toast(`Couldn't open ${comic.name}. The file may be damaged.`);
     which.close();
     goBox(comic.boxId);
   }
+}
+
+// Covers saved by older versions are small and look soft. They're made again, once, from page 1.
+const oldCover = (c) => !isBook(c) && !(c.coverW >= COVER_W);
+async function sharperCover(comic, archive) {
+  if (!oldCover(comic) || !archive) return;
+  try {
+    const look = await makeCover(await archive.page(0));
+    await db.update('comics', comic.id, (c) => ({ ...c, ...look, coverW: COVER_W }));
+    forgetCover(comic.id);
+  } catch (e) { console.warn(e); }
+}
+async function sharperCovers() {
+  if (busy) { toast('Still adding comics. Try again when that finishes.'); return; }
+  busy = true;
+  try {
+    const list = (await db.all('comics')).filter(oldCover);
+    for (const [n, c] of list.entries()) {
+      showProgress(n, list.length, c.name);
+      let book = null;
+      try {
+        book = await openBook((await db.get('files', c.id)).blob, c.format || 'cbz');
+        await sharperCover(c, book);
+      } catch (e) { console.warn(e); } finally { try { book?.close(); } catch { /* already closed */ } }
+    }
+    toast(list.length ? 'Covers are sharper now.' : 'Every cover is already sharp.');
+  } finally {
+    busy = false;
+    $('progressPanel').hidden = true;
+    if (!reader.isOpen && !bookReader.isOpen && location.hash !== '#/settings') render();
+  }
+}
+
+// ---------- search ----------
+const plain = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const searchInput = el('input', { type: 'search', placeholder: 'Search your comics', 'aria-label': 'Search your comics', autocomplete: 'off', enterkeyhint: 'search' });
+const searchBar = el('div', { class: 'search', role: 'search' }, svg('<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>'), searchInput);
+let drawHome = () => {};
+searchInput.addEventListener('input', () => drawHome());
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && searchInput.value) { e.stopPropagation(); searchInput.value = ''; drawHome(); }
+  if (e.key === 'Enter') searchInput.blur();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== '/' || !searchBar.isConnected || !sheet.hidden || reader.isOpen || bookReader.isOpen || /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  e.preventDefault();
+  searchInput.focus();
+});
+
+// Every word has to appear in the name, the author or the box's name.
+function searchResults(query, boxes, comics, lib) {
+  const words = plain(query).split(/\s+/).filter(Boolean);
+  const hit = (...texts) => { const t = plain(texts.join(' ')); return words.every((w) => t.includes(w)); };
+  const byName = (a, b) => naturalCompare(a.name, b.name);
+  const inBox = (c) => lib.box.get(c.boxId)?.name || '';
+  const foundBoxes = boxes.filter((b) => hit(b.name)).sort(byName);
+  const found = comics.filter((c) => hit(c.name, c.author, inBox(c))).sort(byName);
+  if (!foundBoxes.length && !found.length) return [el('p', { class: 'no-hits', role: 'status' }, `Nothing matches "${query.trim()}".`)];
+  return [
+    foundBoxes.length && section('Boxes', foundBoxes.length, lazyGrid('grid boxes', foundBoxes, (b) => boxCard(b, lib), 24)),
+    found.length && section('Issues', found.length, lazyGrid('grid issues', found, (c) => issueCard(c, inBox(c) || 'Not in a box'), 48)),
+  ].filter(Boolean);
 }
 
 // ---------- library ----------
@@ -149,16 +221,14 @@ async function render() {
 
   const childBoxes = lib.kids(currentBox);
   const childComics = lib.issues(currentBox);
-  gridObservers.forEach((o) => o.disconnect());
-  gridObservers = [];
   // Free cover pictures that aren't in this box anymore.
   const keep = new Set([...childComics.map((c) => c.id), ...comics.filter(started).map((c) => c.id)]);
   for (const b of childBoxes) for (const c of lib.covers(b.id)) keep.add(c.id);
   for (const id of [...coverUrls.keys()]) if (!keep.has(id)) forgetCover(id);
-  shelf.replaceChildren();
+  drawHome = () => {};
 
   if (!childBoxes.length && !childComics.length) {
-    shelf.append(emptyState(currentBox === ROOT));
+    shelf.replaceChildren(emptyState(currentBox === ROOT));
     return;
   }
 
@@ -179,10 +249,19 @@ async function render() {
   const order = isRoot
     ? settings.get('homeOrder').filter((id) => !settings.get('homeHidden').includes(id))
     : settings.get('boxOrder');
-  for (const id of order) {
-    const node = builders[id]();
-    if (node) shelf.append(node);
-  }
+  const body = el('div');
+  const draw = () => {
+    gridObservers.forEach((o) => o.disconnect());
+    gridObservers = [];
+    const query = isRoot ? searchInput.value : '';
+    body.replaceChildren(...(query.trim() ? searchResults(query, boxes, comics, lib) : order.map((id) => builders[id]()).filter(Boolean)));
+  };
+  draw();
+  drawHome = draw;
+  if (!isRoot) { shelf.replaceChildren(body); return; }
+  // Keep the search field in place while redrawing, so typing isn't interrupted.
+  if (searchBar.parentNode === shelf) { while (searchBar.nextSibling) searchBar.nextSibling.remove(); while (searchBar.previousSibling) searchBar.previousSibling.remove(); shelf.append(body); }
+  else shelf.replaceChildren(searchBar, body);
 }
 
 function indexLibrary(boxes, comics) {
@@ -207,6 +286,11 @@ function indexLibrary(boxes, comics) {
     if (!total.has(id)) total.set(id, issues(id).length + kids(id).reduce((s, k) => s + countAll(k.id), 0));
     return total.get(id);
   };
+  const read = new Map();
+  const countRead = (id) => {
+    if (!read.has(id)) read.set(id, issues(id).filter((c) => c.done).length + kids(id).reduce((s, k) => s + countRead(k.id), 0));
+    return read.get(id);
+  };
   // First few covers found in a box, looking in smaller boxes if it has no issues of its own.
   const covers = (id, n = 3) => {
     const out = [];
@@ -218,7 +302,7 @@ function indexLibrary(boxes, comics) {
     }
     return out;
   };
-  return { box, kids, issues, countAll, covers };
+  return { box, kids, issues, countAll, countRead, covers };
 }
 
 function renderHeader(lib) {
@@ -314,6 +398,8 @@ function boxCard(box, lib) {
   const parts = [];
   if (subs.length) parts.push(plural(subs.length, 'box', 'boxes'));
   parts.push(total ? plural(total, 'issue', 'issues') : 'Empty');
+  const read = lib.countRead(box.id);
+  if (read) parts.push(read === total ? 'all read' : `${read} read`);
   return el('div', { class: 'card box-card' },
     el('button', { class: 'box', type: 'button', 'aria-label': `${box.name}, ${parts.join(', ')}`,
       onclick: () => goBox(box.id), oncontextmenu: (e) => { e.preventDefault(); boxMenu(box); } },
@@ -479,11 +565,24 @@ function boxMenu(box) {
       const target = await pickBox(`Move "${box.name}" into`, await db.descendantIds(box.id));
       if (target != null && target !== box.parentId) { await db.put('boxes', { ...box, parentId: target }); render(); toast('Box moved'); }
     }),
+    menuBtn('Mark all as read', () => markBox(box, true)),
+    menuBtn('Mark all as unread', () => markBox(box, false)),
     menuBtn('Delete box', async () => {
       if (await confirmSheet(`Delete "${box.name}"?`, 'The box, every box inside it and all their comics are removed from this device.', 'Delete')) {
         await db.deleteBox(box.id); render(); toast('Box deleted');
       }
     }, 'danger')]);
+}
+
+async function markBox(box, done) {
+  const word = done ? 'read' : 'unread';
+  if (!await confirmSheet(`Mark everything in "${box.name}" as ${word}?`, 'This includes the boxes inside it. Your place in unfinished comics is cleared.', `Mark ${word}`)) return;
+  const ids = await db.descendantIds(box.id);
+  for (const c of await db.all('comics')) {
+    if (ids.has(c.boxId)) await db.update('comics', c.id, (x) => ({ ...x, done, lastPage: 0, pos: 0, chPos: 0 }));
+  }
+  render();
+  toast(`Marked as ${word}`);
 }
 
 function comicMenu(c) {
@@ -546,7 +645,7 @@ const setGroup = (title, note, ...rows) =>
   el('section', { class: 'section set-section' },
     el('div', { class: 'section-head' }, el('h2', {}, title)),
     note && el('p', { class: 'set-note' }, note),
-    el('div', { class: 'set-group' }, rows));
+    el('div', { class: 'set-group' }, rows.filter(Boolean)));
 
 // A reorderable list of sections, with optional show/hide switches.
 function orderList(key, defs, hiddenKey) {
@@ -676,6 +775,8 @@ async function renderSettings() {
           segmented('Sort boxes by', [['name', 'Name'], ['added', 'Newest']], settings.get('boxSort'), (v) => settings.set('boxSort', v)), true)),
 
       setGroup('Comic reader', null,
+        setRow('Page sharpness', 'Extra makes ink and lettering crisper. Soft leaves the scan as it is.',
+          segmented('Page sharpness', [['soft', 'Soft'], ['normal', 'Normal'], ['extra', 'Extra']], settings.get('sharpness'), (v) => settings.set('sharpness', v)), true),
         setRow('Manga mode', 'Read right to left. You can still switch it for one comic in the reader.',
           toggle(pref.get('rtl', false), 'Manga mode', (v) => pref.set('rtl', v))),
         setRow('Two-page view', 'Show pages side by side on tablets and wide screens held sideways.',
@@ -738,6 +839,7 @@ async function renderSettings() {
           offlineStatus().then((st) => { note.textContent = st.note; dot.classList.add(st.ready ? 'ok' : 'wait'); });
           return el('div', { class: 'set-row' }, el('div', { class: 'set-text' }, el('b', {}, 'Offline use'), note), dot);
         })(),
+        comics.some(oldCover) && el('button', { class: 'set-action', type: 'button', onclick: sharperCovers }, 'Make older covers sharper'),
         el('button', { class: 'set-action', type: 'button', onclick: async () => {
           if (!await confirmSheet('Mark every comic as unread?', 'Reading progress is cleared for all comics. The comics stay.', 'Mark unread')) return;
           for (const c of await db.all('comics')) if (c.lastPage || c.pos || c.done) await db.put('comics', { ...c, lastPage: 0, pos: 0, chPos: 0, done: false });
@@ -757,7 +859,7 @@ async function renderSettings() {
           renderSettings(); toast('Library emptied');
         } }, 'Delete all comics and boxes')),
 
-      el('p', { class: 'set-about' }, 'Comic Boxes 2.7. Your comics and settings are kept only on this device.')),
+      el('p', { class: 'set-about' }, 'Comic Boxes 2.8. Your comics and settings are kept only on this device.')),
   );
   window.scrollTo(0, 0);
 }
