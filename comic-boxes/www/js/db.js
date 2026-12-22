@@ -46,6 +46,16 @@ export async function get(storeName, id) {
 export async function put(storeName, value) {
   return wrap((await store(storeName, 'readwrite')).put(value));
 }
+// Reads a record, changes it and saves it in one step, so two changes can't undo each other.
+export async function update(storeName, id, change) {
+  const s = await store(storeName, 'readwrite');
+  return new Promise((resolve, reject) => {
+    const req = s.get(id);
+    req.onsuccess = () => { if (req.result) s.put(change(req.result)); };
+    s.transaction.oncomplete = () => resolve();
+    s.transaction.onerror = s.transaction.onabort = () => reject(s.transaction.error);
+  });
+}
 export async function del(storeName, id) {
   return wrap((await store(storeName, 'readwrite')).delete(id));
 }

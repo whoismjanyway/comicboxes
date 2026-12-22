@@ -11,7 +11,7 @@
 // box (same file name and size) are skipped, so importing the same folder twice is safe.
 
 import * as db from './db.js';
-import { COMIC_RE, TEXT_RE, IMAGE_RE, isJunk, importComic, fromImages, expandFolderZip, prettyName, ImportError } from './comic.js';
+import { COMIC_RE, TEXT_RE, IMAGE_RE, isJunk, importComic, fromImages, expandFolderZip, prettyName, ImportError, COVER_W } from './comic.js';
 
 const folderName = (s) => s.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim() || 'Untitled';
 
@@ -158,7 +158,7 @@ export async function run({ jobs }, baseBoxId, onProgress = () => {}) {
         // Books use the title written inside them; file names of books are often just numbers.
         id: db.uid(), name: info.title || job.name, author: info.author || undefined, boxId, pages: info.pages, format: info.format, source: info.source,
         origName, origSize: job.size || info.blob.size, size: info.blob.size,
-        lastPage: 0, done: false, added: Date.now(), cover: info.cover, color: info.color, ratio: info.ratio,
+        lastPage: 0, done: false, added: Date.now(), cover: info.cover, color: info.color, ratio: info.ratio, coverW: COVER_W,
       }, info.blob);
       result.added++;
     } catch (e) {

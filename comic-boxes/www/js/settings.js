@@ -21,6 +21,7 @@ const DEFAULTS = {
   boxSort: 'name',       // name | added
   coverSize: 'medium',   // small | medium | large
   readingCount: 12,
+  sharpness: 'normal',   // soft | normal | extra  (how crisp comic pages are drawn)
   updates: 'manual',    // manual | auto  (when the app may go online to update itself)
   lastUpdateCheck: 0,
   lastBackup: 0,        // when the library was last saved to a backup file

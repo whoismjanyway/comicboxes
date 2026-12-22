@@ -1,19 +1,33 @@
 import * as db from './db.js';
 import { openBook } from './comic.js';
+import { drawSharp, byBrowser, forgetPages } from './sharp.js';
+import * as settings from './settings.js';
 
 const MAX_ZOOM = 6;
 const DOUBLE_TAP_ZOOM = 2.5;
+const SHARPEN = { soft: 0, normal: 0.45, extra: 1 };
+const THUMB_W = 220;
+const dpr = () => window.devicePixelRatio || 1;
+// Rounds a position to a whole screen pixel. A page that sits between two pixels looks blurry.
+const snap = (v) => Math.round(v * dpr()) / dpr();
 const prefs = {
   get(k, d) { try { const v = localStorage.getItem('cb.' + k); return v == null ? d : v === '1'; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('cb.' + k, v ? '1' : '0'); } catch { /* private mode */ } },
 };
 
 export class Reader {
-  constructor({ onClose }) {
+  constructor({ onClose, findNext, onNext }) {
     this.onClose = onClose;
+    this.findNext = findNext; // (comic) => the issue after it in the same box, or null
+    this.onNext = onNext;     // (comic) => open it
     this.root = document.getElementById('reader');
     this.stage = document.getElementById('stage');
     this.pagesEl = document.getElementById('pages');
+    this.detailEl = document.getElementById('detail');
+    this.gridEl = document.getElementById('pageGrid');
+    this.gridBtn = document.getElementById('gridBtn');
+    this.fullBtn = document.getElementById('fullBtn');
+    this.endEl = document.getElementById('endCard');
     this.slider = document.getElementById('pageSlider');
     this.pageNum = document.getElementById('pageNum');
     this.titleEl = document.getElementById('readerTitle');
@@ -21,7 +35,10 @@ export class Reader {
     this.dirBtn = document.getElementById('dirBtn');
 
     this.isOpen = false;
-    this.urls = new Map();
+    this.data = new Map();   // page number -> { blob, url, img } (promises)
+    this.fits = new Map();   // page + size -> { promise, canvas }: pages drawn at screen size
+    this.view = [];          // what's on screen: [{ i, el, img, blob, x, y, w, h }]
+    this.saving = Promise.resolve();
     this.scale = 1; this.tx = 0; this.ty = 0;
     this.pointers = new Map();
     this.spread = prefs.get('spread', true);
@@ -33,25 +50,30 @@ export class Reader {
     this.slider.addEventListener('input', () => { this.pageNum.textContent = `${this.slider.value} / ${this.count}`; });
     this.slider.addEventListener('change', () => this.show(this.viewStart(+this.slider.value - 1)));
 
+    this.gridBtn.addEventListener('click', () => (this.gridEl.hidden ? this.openGrid() : this.closeGrid()));
+    this.fullBtn.addEventListener('click', () => this.toggleFull());
+    document.addEventListener('fullscreenchange', () => this.fullBtn.setAttribute('aria-pressed', String(!!document.fullscreenElement)));
+
     this.stage.addEventListener('pointerdown', (e) => this.down(e));
     this.stage.addEventListener('pointermove', (e) => this.move(e));
     this.stage.addEventListener('pointerup', (e) => this.up(e));
     this.stage.addEventListener('pointercancel', (e) => this.up(e));
     this.stage.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     window.addEventListener('keydown', (e) => this.key(e));
-    window.addEventListener('resize', () => { if (this.isOpen) this.show(this.viewStart(this.page)); });
+    window.addEventListener('resize', () => { if (this.isOpen && this.archive) this.show(this.viewStart(this.page)); });
   }
 
   // ---------- open / close ----------
   async open(comic) {
     if (this.isOpen && this.comic && this.comic.id === comic.id) return;
     if (this.isOpen) this.close();
-    this.releaseUrls();
+    this.releasePages();
     // Defaults may have changed in Settings since the last comic.
     this.spread = prefs.get('spread', true);
     this.rtl = prefs.get('rtl', false);
     this.tapTurn = prefs.get('tapTurn', true);
     this.keepAwake(prefs.get('awake', false));
+    this.sharpen = SHARPEN[settings.get('sharpness')] ?? SHARPEN.normal;
     this.comic = comic;
     this.isOpen = true;
     this.root.hidden = false;
@@ -59,6 +81,8 @@ export class Reader {
     this.pagesEl.replaceChildren(Object.assign(document.createElement('div'), { className: 'loading', textContent: 'Opening…' }));
     this.setChrome(true);
     this.syncButtons();
+    this.hideEnd();
+    this.closeGrid();
 
     const file = await db.get('files', comic.id);
     if (!file) throw new Error('file missing');
@@ -73,19 +97,41 @@ export class Reader {
   }
 
   close() {
-    if (!this.isOpen) return;
+    if (!this.isOpen) return this.saving;
     this.isOpen = false;
+    this.token = null;
     this.root.hidden = true;
+    this.hideEnd();
+    this.closeGrid();
+    clearTimeout(this.settleTimer);
     this.keepAwake(false);
     clearTimeout(this.tapTimer);
-    this.releaseUrls();
+    this.flushProgress();
+    this.releasePages();
+    forgetPages();
     try { this.archive?.close(); } catch { /* already closed */ }
     this.archive = null;
+    return this.saving;
   }
 
-  releaseUrls() {
-    for (const u of this.urls.values()) u.then((x) => URL.revokeObjectURL(x)).catch(() => {});
-    this.urls.clear();
+  releasePages() {
+    for (const d of this.data.values()) d.then((x) => x.url && URL.revokeObjectURL(x.url));
+    this.data.clear();
+    for (const f of this.fits.values()) this.dropFit(f);
+    this.fits.clear();
+    this.clearDetail();
+    this.view = [];
+    this.pagesEl.replaceChildren();
+  }
+  // Emptying a canvas gives its memory back right away on iPhones.
+  dropFit(f) {
+    f.dropped = true;
+    if (f.canvas) { f.canvas.remove(); f.canvas.width = f.canvas.height = 0; }
+  }
+
+  toggleFull() {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen?.().catch(() => {});
   }
 
   // Keeps the screen from dimming while reading (where the browser allows it).
@@ -118,15 +164,72 @@ export class Reader {
     return [start, start + 1].filter((i) => i < this.count);
   }
 
-  url(i) {
-    if (!this.urls.has(i)) {
-      this.urls.set(i, this.archive.page(i).then((b) => URL.createObjectURL(b)));
+  // Reads a page out of the comic. Never fails: a damaged page comes back as { bad: true }.
+  pageData(i) {
+    if (!this.data.has(i)) {
+      this.data.set(i, this.archive.page(i)
+        .then((blob) => ({ blob, url: URL.createObjectURL(blob) }))
+        .catch((e) => { console.warn(`Page ${i + 1}:`, e); return { bad: true }; }));
     }
-    return this.urls.get(i);
+    return this.data.get(i);
   }
+  async pageImage(i) {
+    const d = await this.pageData(i);
+    if (d.bad || d.img) return d;
+    d.loading ??= (async () => {
+      const img = new Image();
+      img.src = d.url;
+      img.alt = `Page ${i + 1}`;
+      img.draggable = false;
+      await img.decode().catch(() => img.complete || new Promise((r) => { img.onload = img.onerror = r; }));
+      if (img.naturalWidth) d.img = img; else d.bad = true;
+    })();
+    await d.loading;
+    return d;
+  }
+
+  // Where each page goes, in whole screen pixels, side by side and centered.
+  layout(idx, datas) {
+    const box = this.stage.getBoundingClientRect();
+    const W = box.width, H = box.height;
+    const pages = datas.map((d, n) => {
+      const nw = d.img ? d.img.naturalWidth : 1000, nh = d.img ? d.img.naturalHeight : 1500;
+      const s = Math.min(W / idx.length / nw, H / nh, 1);
+      return { i: idx[n], img: d.img, blob: d.blob, w: Math.max(1 / dpr(), snap(nw * s)), h: Math.max(1 / dpr(), snap(nh * s)) };
+    });
+    let x = snap((W - pages.reduce((t, p) => t + p.w, 0)) / 2);
+    for (const p of this.rtl ? [...pages].reverse() : pages) {
+      p.x = x; p.y = snap((H - p.h) / 2);
+      x = snap(x + p.w);
+    }
+    return pages;
+  }
+
+  // The page drawn at exactly the size it has on screen (kept for the pages next to this one).
+  fit(p, priority) {
+    if (!p.img || p.blob.type === 'image/gif') return null; // GIFs may move: leave them to the browser
+    const dw = Math.round(p.w * dpr()), dh = Math.round(p.h * dpr());
+    const key = `${p.i}:${dw}x${dh}`;
+    let f = this.fits.get(key);
+    if (!f) {
+      f = { i: p.i, canvas: null };
+      f.promise = drawSharp({ key: this.pageKey(p.i), blob: p.blob, img: p.img, dw, dh, amount: this.sharpen, priority, stale: () => f.dropped })
+        .then((c) => { if (f.dropped) { if (c) c.width = c.height = 0; return null; } f.canvas = c; return c; });
+      this.fits.set(key, f);
+    }
+    return f;
+  }
+  pageKey(i) { return `${this.comic.id}:${i}`; }
+
   trimCache(keep) {
-    for (const [i, u] of this.urls) {
-      if (Math.abs(i - keep) > (this.archive && this.archive.preload === 1 ? 2 : 6)) { u.then((x) => URL.revokeObjectURL(x)); this.urls.delete(i); }
+    const far = this.archive.preload === 1 ? 2 : 6;
+    for (const [i, d] of this.data) {
+      if (Math.abs(i - keep) > far) { d.then((x) => x.url && URL.revokeObjectURL(x.url)); this.data.delete(i); }
+    }
+    const wanted = new Set(this.view.map((p) => `${p.i}:${Math.round(p.w * dpr())}x${Math.round(p.h * dpr())}`));
+    for (const [k, f] of this.fits) {
+      if (wanted.has(k)) continue;
+      if (f.i < keep - 2 || f.i > keep + 3) { this.dropFit(f); this.fits.delete(k); }
     }
   }
 
@@ -135,41 +238,58 @@ export class Reader {
     start = Math.max(0, Math.min(start, this.count - 1));
     const token = (this.token = Symbol('view'));
     this.page = start;
+    this.hideEnd();
     const idx = this.viewPages(start);
     this.updateBar(idx);
 
-    const srcs = await Promise.all(idx.map((i) => this.url(i)));
+    // Big pages can take a moment: say so instead of looking stuck.
+    const slow = setTimeout(() => { if (token === this.token) this.root.classList.add('waiting'); }, 350);
+    const datas = await Promise.all(idx.map((i) => this.pageImage(i)));
+    clearTimeout(slow);
     if (token !== this.token || !this.isOpen) return;
+    this.root.classList.remove('waiting');
 
-    const imgs = srcs.map((src, n) => {
-      const img = new Image();
-      img.src = src;
-      img.alt = `Page ${idx[n] + 1}`;
-      img.draggable = false;
-      return img;
-    });
-    await Promise.all(imgs.map((img) => img.decode().catch(() => {})));
-    if (token !== this.token) return;
-
-    this.pagesEl.classList.toggle('spread', idx.length > 1);
-    this.pagesEl.classList.toggle('rtl', this.rtl);
-    this.pagesEl.replaceChildren(...imgs);
+    this.clearDetail();
+    this.view = this.layout(idx, datas);
+    for (const p of this.view) {
+      p.el = document.createElement('div');
+      p.el.className = 'page';
+      p.el.style.cssText = `left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px`;
+      if (!p.img) {
+        p.el.classList.add('bad');
+        p.el.textContent = `Page ${p.i + 1} can't be shown. It may be damaged in the file.`;
+        continue;
+      }
+      p.el.append(p.img);
+      const f = this.fit(p, 2);
+      if (f?.canvas) p.el.append(f.canvas);
+      else f?.promise.then((c) => { if (c && token === this.token) p.el.append(c); });
+    }
+    this.pagesEl.replaceChildren(...this.view.map((p) => p.el));
     this.resetZoom(false);
-
-    // Warm up the next pages so turning feels instant.
-    const after = start + idx.length;
-    const ahead = this.archive.preload ?? 3;
-    for (let i = after; i < Math.min(after + ahead, this.count); i++) this.url(i);
-    if (start > 0) this.url(start - 1);
     this.trimCache(start);
     this.saveProgress(idx[idx.length - 1]);
+    this.warmUp(start + idx.length, start, token);
+  }
+
+  // Gets the next pages ready so turning feels instant.
+  async warmUp(after, start, token) {
+    const ahead = this.archive.preload ?? 3;
+    for (let i = after; i < Math.min(after + ahead, this.count); i++) this.pageData(i);
+    if (start > 0) this.pageData(start - 1);
+    if (after >= this.count) return;
+    const idx = this.viewPages(after);
+    const datas = await Promise.all(idx.map((i) => this.pageImage(i)));
+    if (token !== this.token) return;
+    for (const p of this.layout(idx, datas)) this.fit(p, 1);
   }
 
   next() {
     const n = this.page + this.viewPages(this.page).length;
-    if (n < this.count) { this.show(n); this.setChrome(false); }
+    if (n < this.count) { this.show(n); this.setChrome(false); } else if (this.archive) this.showEnd();
   }
   prev() {
+    if (!this.endEl.hidden) { this.hideEnd(); return; }
     if (this.page > 0) { this.show(this.viewStart(this.page - 1)); this.setChrome(false); }
   }
   forward() { this.rtl ? this.prev() : this.next(); }
@@ -185,18 +305,107 @@ export class Reader {
   syncButtons() {
     this.spreadBtn.setAttribute('aria-pressed', String(this.spread));
     this.dirBtn.setAttribute('aria-pressed', String(this.rtl));
+    this.fullBtn.hidden = !document.fullscreenEnabled;
     this.spreadBtn.hidden = !(window.innerWidth >= 700);
   }
 
   saveProgress(lastShown) {
     clearTimeout(this.saveTimer);
-    const id = this.comic.id;
     const done = lastShown >= this.count - 1;
-    const page = this.page;
-    this.saveTimer = setTimeout(async () => {
-      const c = await db.get('comics', id);
-      if (c) await db.put('comics', { ...c, lastPage: done ? 0 : page, done: c.done || done });
-    }, 300);
+    this.unsaved = { id: this.comic.id, page: this.page, done };
+    this.saveTimer = setTimeout(() => this.flushProgress(), 300);
+  }
+  flushProgress() {
+    clearTimeout(this.saveTimer);
+    const u = this.unsaved;
+    if (!u) return;
+    this.unsaved = null;
+    this.saving = db.update('comics', u.id, (c) => ({ ...c, lastPage: u.done ? 0 : u.page, done: c.done || u.done })).catch((e) => console.warn(e));
+  }
+
+  // ---------- the end of a comic ----------
+  async showEnd() {
+    if (!this.endEl.hidden) return;
+    const comic = this.comic;
+    const next = await this.findNext?.(comic);
+    if (!this.isOpen || this.comic !== comic || this.page + this.viewPages(this.page).length < this.count) return;
+    const make = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text || '' });
+    const button = (cls, text, fn) => { const b = make('button', cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
+    const card = make('div', 'end-card');
+    card.append(make('h2', '', next ? 'Next issue' : 'The end'));
+    if (next) {
+      if (next.cover) {
+        const img = new Image();
+        img.alt = '';
+        this.endUrl = URL.createObjectURL(next.cover);
+        img.src = this.endUrl;
+        card.append(img);
+      }
+      card.append(make('p', '', next.name), button('btn primary', 'Read it now', () => this.onNext(next)));
+    } else card.append(make('p', '', `You finished ${comic.name}.`));
+    card.append(button('btn', 'Read this one again', () => this.show(0)), button('btn', 'Back to the box', () => this.onClose()));
+    this.endEl.replaceChildren(card);
+    this.endEl.hidden = false;
+    this.setChrome(true);
+    card.querySelector('button').focus({ preventScroll: true });
+  }
+  hideEnd() {
+    this.endEl.hidden = true;
+    this.endEl.replaceChildren();
+    if (this.endUrl) { URL.revokeObjectURL(this.endUrl); this.endUrl = null; }
+  }
+
+  // ---------- all pages at a glance ----------
+  openGrid() {
+    if (!this.archive) return;
+    const archive = this.archive;
+    const wanted = new Set();
+    let running = false;
+    const pump = async () => {
+      if (running) return;
+      running = true;
+      while (wanted.size && !this.gridEl.hidden && this.archive === archive) {
+        const b = wanted.values().next().value;
+        wanted.delete(b);
+        const i = +b.dataset.page;
+        try {
+          const blob = await (archive.thumb ? archive.thumb(i, THUMB_W * 1.5) : archive.page(i));
+          const c = await drawSharp({ blob, dw: THUMB_W, dh: 0, amount: 0.3, stale: () => this.gridEl.hidden });
+          if (c) { b.querySelector('.thumb').replaceChildren(c); io.unobserve(b); }
+        } catch { io.unobserve(b); }
+      }
+      running = false;
+    };
+    const io = this.gridIO = new IntersectionObserver((list) => {
+      for (const e of list) if (e.isIntersecting) wanted.add(e.target); else wanted.delete(e.target);
+      pump();
+    }, { root: this.gridEl, rootMargin: '200px 0px' });
+    const onScreen = this.viewPages(this.page);
+    const items = Array.from({ length: this.count }, (_, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.page = i;
+      b.setAttribute('aria-label', `Go to page ${i + 1}`);
+      if (onScreen.includes(i)) b.setAttribute('aria-current', 'page');
+      b.innerHTML = `<span class="thumb"></span><span>${i + 1}</span>`;
+      b.addEventListener('click', () => { this.closeGrid(); this.show(this.viewStart(i)); this.setChrome(false); });
+      return b;
+    });
+    this.gridEl.replaceChildren(...items);
+    this.gridEl.style.direction = this.rtl ? 'rtl' : 'ltr';
+    this.gridEl.hidden = false;
+    this.setChrome(true);
+    this.gridBtn.setAttribute('aria-expanded', 'true');
+    items[this.page].scrollIntoView({ block: 'center' });
+    items[this.page].focus({ preventScroll: true });
+    items.forEach((b) => io.observe(b));
+  }
+  closeGrid() {
+    this.gridIO?.disconnect();
+    this.gridIO = null;
+    this.gridEl.hidden = true;
+    this.gridEl.replaceChildren();
+    this.gridBtn.setAttribute('aria-expanded', 'false');
   }
 
   setChrome(visible) {
@@ -207,12 +416,11 @@ export class Reader {
   // ---------- zoom and pan ----------
   bounds() {
     // Area covered by the page images, before zoom, in stage coordinates.
-    const imgs = [...this.pagesEl.querySelectorAll('img')];
-    if (!imgs.length) return { x0: 0, y0: 0, x1: this.stage.clientWidth, y1: this.stage.clientHeight };
+    if (!this.view.length) return { x0: 0, y0: 0, x1: this.stage.clientWidth, y1: this.stage.clientHeight };
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const im of imgs) {
-      x0 = Math.min(x0, im.offsetLeft); y0 = Math.min(y0, im.offsetTop);
-      x1 = Math.max(x1, im.offsetLeft + im.offsetWidth); y1 = Math.max(y1, im.offsetTop + im.offsetHeight);
+    for (const p of this.view) {
+      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x + p.w); y1 = Math.max(y1, p.y + p.h);
     }
     return { x0, y0, x1, y1 };
   }
@@ -227,8 +435,71 @@ export class Reader {
     this.ty = fit(this.ty, b.y0, b.y1, H, H);
   }
   apply(animate = false) {
+    this.tx = snap(this.tx); this.ty = snap(this.ty);
     this.pagesEl.classList.toggle('animate', animate);
+    this.pagesEl.classList.toggle('zoomed', this.scale > 1.01);
     this.pagesEl.style.transform = `translate3d(${this.tx}px, ${this.ty}px, 0) scale(${this.scale})`;
+    // The crisp picture of the zoomed-in part moves along until a new one is ready.
+    const d = this.drawnAt;
+    if (d) {
+      const k = this.scale / d.scale;
+      this.detailEl.classList.toggle('animate', animate);
+      this.detailEl.style.transform = `translate3d(${this.tx - k * d.tx}px, ${this.ty - k * d.ty}px, 0) scale(${k})`;
+    }
+    clearTimeout(this.settleTimer);
+    this.settleTimer = setTimeout(() => this.drawDetail(), animate ? 240 : 110);
+  }
+
+  // Zooming only stretches the page, which looks soft. Once the fingers stop, the part on
+  // screen is drawn again from the original at full sharpness (PDFs are redrawn from scratch).
+  clearDetail() {
+    clearTimeout(this.settleTimer);
+    this.detailJob = null;
+    this.drawnAt = null;
+    for (const c of this.detailEl.children) c.width = c.height = 0;
+    this.detailEl.replaceChildren();
+    this.detailEl.classList.remove('animate');
+  }
+  async drawDetail() {
+    if (!this.isOpen || !this.archive) return;
+    if (this.scale <= 1.01) { this.clearDetail(); return; }
+    const job = (this.detailJob = {});
+    const at = { scale: this.scale, tx: this.tx, ty: this.ty };
+    const stale = () => this.detailJob !== job;
+    const W = this.stage.clientWidth, H = this.stage.clientHeight, s = this.scale;
+    const areas = this.view.map((p) => {
+      if (!p.img || p.blob.type === 'image/gif') return null;
+      const left = p.x * s + at.tx, top = p.y * s + at.ty, w = p.w * s, h = p.h * s;
+      const x0 = snap(Math.max(0, left)), y0 = snap(Math.max(0, top));
+      const x1 = snap(Math.min(W, left + w)), y1 = snap(Math.min(H, top + h));
+      const dw = Math.round((x1 - x0) * dpr()), dh = Math.round((y1 - y0) * dpr());
+      if (dw < 1 || dh < 1) return null;
+      const rect = [(x0 - left) / w, (y0 - top) / h, (x1 - x0) / w, (y1 - y0) / h];
+      return { p, rect, dw, dh, css: `left:${x0}px;top:${y0}px;width:${x1 - x0}px;height:${y1 - y0}px` };
+    }).filter(Boolean);
+    // Right away: the browser's own scaling of the original. Then the best version replaces it.
+    this.placeDetail(areas.map((a) => this.styled(byBrowser({ img: a.p.img, ...a }), a.css)), at);
+    const parts = await Promise.all(areas.map(async ({ p, rect, dw, dh, css }) => {
+      const c = this.archive.region
+        ? await this.archive.region(p.i, rect, dw, dh, stale).catch(() => null)
+        : await drawSharp({ key: this.pageKey(p.i), blob: p.blob, img: p.img, rect, dw, dh, amount: this.sharpen, priority: 3, stale });
+      return this.styled(c, css);
+    }));
+    const ready = parts.filter(Boolean);
+    if (stale()) { ready.forEach((c) => { c.width = c.height = 0; }); return; }
+    this.placeDetail(ready, at);
+  }
+  styled(c, css) { if (c) c.style.cssText = css; return c; }
+  placeDetail(canvases, at) {
+    const ready = canvases.filter(Boolean);
+    if (!ready.length) return;
+    for (const c of this.detailEl.children) c.width = c.height = 0;
+    this.drawnAt = at;
+    this.detailEl.classList.remove('animate');
+    this.detailEl.replaceChildren(...ready);
+    // The view may have moved a little while this was being drawn.
+    const k = this.scale / at.scale;
+    this.detailEl.style.transform = `translate3d(${this.tx - k * at.tx}px, ${this.ty - k * at.ty}px, 0) scale(${k})`;
   }
   resetZoom(animate = true) {
     this.scale = 1; this.tx = 0; this.ty = 0;
@@ -367,7 +638,13 @@ export class Reader {
     }
   }
   key(e) {
-    if (!this.isOpen || !document.getElementById('sheet').hidden) return;
+    if (!this.isOpen || e.metaKey || e.ctrlKey || e.altKey || !document.getElementById('sheet').hidden) return;
+    if (!this.gridEl.hidden) {
+      if (e.key === 'Escape') { this.closeGrid(); this.gridBtn.focus(); e.preventDefault(); }
+      return;
+    }
+    if (!this.endEl.hidden && (e.key === ' ' || e.key === 'Enter')) return; // presses the focused button
+    if (e.target === this.slider && e.key.startsWith('Arrow')) return;
     const W = this.stage.clientWidth / 2, H = this.stage.clientHeight / 2;
     switch (e.key) {
       case 'ArrowRight': this.rtl ? this.prev() : this.next(); break;
@@ -376,6 +653,10 @@ export class Reader {
       case 'PageUp': this.prev(); break;
       case '+': case '=': this.zoomAt(W, H, this.scale * 1.4, true); break;
       case '-': this.zoomAt(W, H, this.scale / 1.4, true); break;
+      case 'Home': this.show(0); break;
+      case 'End': this.show(this.viewStart(this.count - 1)); break;
+      case 'f': case 'F': if (!this.fullBtn.hidden) this.toggleFull(); break;
+      case 'g': case 'G': this.openGrid(); break;
       case '0': this.resetZoom(true); break;
       case 'Escape': this.onClose(); break;
       default: return;
