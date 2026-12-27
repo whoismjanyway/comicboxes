@@ -11,7 +11,8 @@ shop's long boxes, with boxes inside boxes, and read them with pinch-to-zoom. Wo
 - **Formats:** CBZ, CBR, CB7, CBT, PDF, EPUB, ZIP and folders of pictures. Even 1 GB files work on a phone.
 - **Books:** EPUB, MOBI, FB2 and TXT, with your choice of font, text size, line spacing, margins,
   alignment and page color (white, sepia, gray, black), page by page or scrolling.
-- **Reader:** pinch and double-tap zoom, swipe or tap to turn pages, two-page view on tablets, Manga mode.
+- **Reader:** pinch and double-tap zoom, swipe or tap to turn pages, two-page view on tablets, Manga mode,
+  panel-by-panel reading and enlarged speech balloons.
 - **Black or white theme**, a Keep reading row, and a Settings page to arrange everything.
 - **Send boxes or issues to another device** on the same Wi-Fi by typing a short code or scanning a QR code.
 - **Backups** of your whole library in one file, so a new phone or a deleted app doesn't lose your comics.
@@ -37,4 +38,6 @@ The full guide covers adding comics, folders and very large files, the reader, s
 building a real iOS/Android app, and publishing: **[comic-boxes/README.md](comic-boxes/README.md)**.
 
 The app's files are in [`comic-boxes/www`](comic-boxes/www). Every change pushed to `main`
-is published automatically by [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
+is published automatically by [`.github/workflows/pages.yml`](.github/workflows/pages.yml), once
+the tests in [`tests`](tests) pass. To run them yourself: `cd tests`, `npm install`,
+`npx playwright install chromium webkit`, then `npm test`.

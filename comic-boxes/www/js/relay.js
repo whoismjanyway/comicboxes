@@ -10,6 +10,7 @@
 // QR codes both ways, which needs no internet at all.
 //
 // To use your own ntfy server instead, set localStorage 'cb.relay' to its address.
+import { tr } from './i18n.js';
 
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // no 0/O, 1/I/L: easy to read and type
 const CODE_LENGTH = 6;
@@ -154,7 +155,7 @@ export async function fetchOffer(code) {
   for (let attempt = 0; attempt < 3; attempt++) {
     let msgs;
     try { msgs = await poll(`${topic}o`); } catch {
-      throw new Error('Couldn\'t reach the internet to look up that code. If this Wi-Fi has no internet, scan the QR code on the other device instead.');
+      throw new Error(tr('Couldn\'t reach the internet to look up that code. If this Wi-Fi has no internet, scan the QR code on the other device instead.'));
     }
     for (const m of msgs.reverse()) {
       const o = await unseal(key, m.message);
@@ -162,7 +163,7 @@ export async function fetchOffer(code) {
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
-  throw new Error('No device is waiting with that code. Check the code, and that the other device still shows it.');
+  throw new Error(tr('No device is waiting with that code. Check the code, and that the other device still shows it.'));
 }
 
 // Receiver: sends its reply. Throws if the relay can't be reached.

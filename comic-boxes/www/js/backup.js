@@ -7,6 +7,7 @@
 //   then, for each comic in the list's order: its cover bytes (if any), then its file bytes.
 // The file is assembled from the stored comics without reading them into memory, and read back
 // in slices, so even very large libraries work on a phone.
+import { tr } from './i18n.js';
 import * as db from './db.js';
 import { pack, planMerge, saveComic } from './transfer.js';
 
@@ -24,8 +25,27 @@ export const isApple = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (/M
 
 const SETTING_KEYS = ['cb.settings', 'cb.theme', 'cb.rtl', 'cb.spread', 'cb.tapTurn', 'cb.awake', 'cb.book'];
 
-export async function makeBackup() {
+// The comics already in a backup, so the next one can hold only the new ones.
+const SAVED_KEY = 'cb.backedUp';
+function savedIds() {
+  try { return new Set(JSON.parse(localStorage.getItem(SAVED_KEY) || '[]')); } catch { return new Set(); }
+}
+export function markSaved(ids) {
+  try { localStorage.setItem(SAVED_KEY, JSON.stringify([...new Set([...savedIds(), ...ids])])); } catch { /* ignore */ }
+}
+// lastBackup: for backups made before this list existed.
+export function notSaved(comics, lastBackup) {
+  const saved = savedIds();
+  return comics.filter((c) => !saved.has(c.id) && (saved.size || !((c.added || 0) <= lastBackup)));
+}
+
+// only: the ids to include, or nothing for the whole library.
+export async function makeBackup(only) {
   const p = await pack({ everything: true });
+  if (only) {
+    p.comics = p.comics.filter((c) => only.has(c.key));
+    p.bytes = p.comics.reduce((t, c) => t + c.fileSize + c.coverSize, 0);
+  }
   const settings = {};
   for (const k of SETTING_KEYS) { try { const v = localStorage.getItem(k); if (v != null) settings[k] = v; } catch { /* ignore */ } }
   const list = {
@@ -41,8 +61,8 @@ export async function makeBackup() {
     parts.push(c.file);
   }
   const d = new Date();
-  const name = `Comic Boxes backup ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}${EXT}`;
-  return { blob: new Blob(parts, { type: 'application/octet-stream' }), name, comics: p.comics.length, boxes: p.boxes.length, bytes: p.bytes };
+  const name = `Comic Boxes backup ${only ? 'new comics ' : ''}${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}${only ? ` ${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}` : ''}${EXT}`;
+  return { blob: new Blob(parts, { type: 'application/octet-stream' }), name, ids: p.comics.map((c) => c.key), comics: p.comics.length, boxes: p.boxes.length, bytes: p.bytes };
 }
 
 // Hands the file to the person: a download, or on iPhone/iPad the share sheet ("Save to Files").
@@ -105,7 +125,7 @@ async function assemble(files) {
   for (const g of groups.values()) {
     if (g.parts.size !== g.n) {
       const missing = Array.from({ length: g.n }, (_, i) => i + 1).filter((i) => !g.parts.has(i));
-      throw new Error(`This backup is in ${g.n} parts. Pick all ${g.n} at once (missing: part ${missing.join(', ')}).`);
+      throw new Error(tr`This backup is in ${g.n} parts. Pick all ${g.n} at once (missing: part ${missing.join(', ')}).`);
     }
     const ordered = Array.from({ length: g.n }, (_, i) => g.parts.get(i + 1).slice(PART_HEAD));
     whole.push(new File(ordered, g.name.replace(/ \(part \d+ of \d+\)/, ''), { type: 'application/octet-stream' }));
@@ -126,12 +146,12 @@ export async function restoreAll(files, onProgress) {
 async function readList(file) {
   const headLen = MAGIC.length + 13;
   const head = await file.slice(0, headLen).text();
-  if (!head.startsWith(MAGIC)) throw new Error(`${file.name} isn't a Comic Boxes backup.`);
+  if (!head.startsWith(MAGIC)) throw new Error(tr`${file.name} isn't a Comic Boxes backup.`);
   const len = parseInt(head.slice(MAGIC.length, MAGIC.length + 12), 10);
-  if (!(len > 0)) throw new Error(`${file.name} is damaged.`);
+  if (!(len > 0)) throw new Error(tr`${file.name} is damaged.`);
   let list;
-  try { list = JSON.parse(await file.slice(headLen, headLen + len).text()); } catch { throw new Error(`${file.name} is damaged.`); }
-  if (!list || !Array.isArray(list.comics) || !Array.isArray(list.boxes)) throw new Error(`${file.name} is damaged.`);
+  try { list = JSON.parse(await file.slice(headLen, headLen + len).text()); } catch { throw new Error(tr`${file.name} is damaged.`); }
+  if (!list || !Array.isArray(list.comics) || !Array.isArray(list.boxes)) throw new Error(tr`${file.name} is damaged.`);
   return { list, start: headLen + len };
 }
 
@@ -150,7 +170,7 @@ export async function restore(file, onProgress) {
     where.set(c.key, { cover: [at, at + cover], file: [at + cover, at + cover + size] });
     at += cover + size;
   }
-  if (file.size < at) throw new Error(`${file.name} is incomplete: it may not have finished saving. Make a new backup and try again.`);
+  if (file.size < at) throw new Error(tr`${file.name} is incomplete: it may not have finished saving. Make a new backup and try again.`);
 
   const hadComics = (await db.all('comics')).length > 0;
   const items = await planMerge(list);
@@ -164,7 +184,7 @@ export async function restore(file, onProgress) {
     try {
       await saveComic(c, cover, blob);
     } catch {
-      throw new Error(`This device ran out of space after restoring ${added} ${added === 1 ? 'comic' : 'comics'}. They're kept.`);
+      throw new Error(tr`This device ran out of space after restoring ${added} ${tr(added === 1 ? 'comic' : 'comics')}. They're kept.`);
     }
     added++;
   }

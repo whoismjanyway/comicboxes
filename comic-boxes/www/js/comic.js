@@ -13,6 +13,7 @@
 //
 // Converting comics at import time means the comic reader only ever deals with CBZ or PDF.
 
+import { tr } from './i18n.js';
 import { LazyZip, writeZip } from './zip.js';
 import { lazyRar } from './rar.js';
 import { bookInfo, bookFormatFor, plainCover, BookError } from './book.js';
@@ -60,8 +61,8 @@ const WHOLE_FILE_LIMIT = IS_MOBILE ? 250e6 : 1500e6;
 const mb = (n) => `${Math.round(n / 1e6)} MB`;
 function checkWholeFile(file, what) {
   if (file.size > WHOLE_FILE_LIMIT) {
-    throw new ImportError(`${file.name} (${mb(file.size)}) is too big to open on this device as ${what}. `
-      + 'Convert it to CBZ on a computer (see README), then add the CBZ.');
+    throw new ImportError(tr`${file.name} (${mb(file.size)}) is too big to open on this device as ${what}. `
+      + tr('Convert it to CBZ on a computer (see README), then add the CBZ.'));
   }
 }
 
@@ -287,16 +288,16 @@ async function finish(blob, format, source, firstPage, pages) {
 async function fromZip(file, source) {
   const lazy = await lazyImages(file);
   if (lazy) {
-    if (!lazy.entries.length) throw new ImportError(`${file.name} has no pages inside.`);
+    if (!lazy.entries.length) throw new ImportError(tr`${file.name} has no pages inside.`);
     const first = await lazy.zip.read(lazy.entries[0], mimeFor(lazy.entries[0].name));
     return finish(file, 'cbz', source, first, lazy.entries.length);
   }
   if (await LazyZip.open(file).then(() => false, () => true)) throw new Error('not a zip'); // e.g. a RAR named .cbz
-  checkWholeFile(file, 'this kind of ZIP');
+  checkWholeFile(file, tr('this kind of ZIP'));
   // eslint-disable-next-line no-undef
   const zip = await JSZip.loadAsync(file);
   const entries = imageEntries(zip);
-  if (!entries.length) throw new ImportError(`${file.name} has no pages inside.`);
+  if (!entries.length) throw new ImportError(tr`${file.name} has no pages inside.`);
   const first = new Blob([await entries[0].async('blob')], { type: mimeFor(entries[0].name) });
   return finish(file, 'cbz', source, first, entries.length);
 }
@@ -306,14 +307,14 @@ async function fromLibarchive(file) {
     // Most CBRs: keep the original file and read pages one at a time (no conversion, low memory).
     const r = await openRar(file);
     if (r) {
-      if (!r.pages.length) throw new ImportError(`${file.name} has no pages inside.`);
+      if (!r.pages.length) throw new ImportError(tr`${file.name} has no pages inside.`);
       const first = await r.rar.read(r.pages[0], mimeFor(r.pages[0].name));
       return finish(file, 'rar', extOf(file.name) === 'rar' ? 'RAR' : 'CBR', first, r.pages.length);
     }
     // A "CBR" that is really a ZIP file.
     const z = await lazyImages(file);
     if (z) {
-      if (!z.entries.length) throw new ImportError(`${file.name} has no pages inside.`);
+      if (!z.entries.length) throw new ImportError(tr`${file.name} has no pages inside.`);
       return finish(file, 'cbz', 'CBR', await z.zip.read(z.entries[0], mimeFor(z.entries[0].name)), z.entries.length);
     }
   }
@@ -324,17 +325,17 @@ async function fromLibarchive(file) {
   try {
     arc = await Archive.open(file);
   } catch {
-    throw new ImportError(`${file.name} couldn't be opened. It may be damaged.`);
+    throw new ImportError(tr`${file.name} couldn't be opened. It may be damaged.`);
   }
   try {
-    if (await arc.hasEncryptedData()) throw new ImportError(`${file.name} is password protected.`);
+    if (await arc.hasEncryptedData()) throw new ImportError(tr`${file.name} is password protected.`);
     await arc.extractFiles();
     const all = await arc.getFilesArray();
     const images = all
       .map((e) => ({ name: (e.path || '') + e.file.name, blob: e.file }))
       .filter((e) => IMAGE_RE.test(e.name) && !isJunk(e.name))
       .sort((a, b) => naturalCompare(a.name, b.name));
-    if (!images.length) throw new ImportError(`${file.name} has no pages inside.`);
+    if (!images.length) throw new ImportError(tr`${file.name} has no pages inside.`);
     images.forEach((im) => { im.blob = new Blob([im.blob], { type: mimeFor(im.name) }); });
     // Close the archive first: this frees the memory it used before the new file is built.
     arc.close();
@@ -387,7 +388,7 @@ async function epubAsComic(file) {
   const zip = await JSZip.loadAsync(file);
   const ordered = await epubPageOrder(zip);
   const entries = ordered.length ? ordered : imageEntries(zip);
-  if (!entries.length) throw new ImportError(`${file.name} has nothing to read inside. It may be damaged.`);
+  if (!entries.length) throw new ImportError(tr`${file.name} has nothing to read inside. It may be damaged.`);
   const images = [];
   for (const e of entries) images.push({ name: e.name, blob: new Blob([await e.async('blob')], { type: mimeFor(e.name) }) });
   const cbz = await packCbz(images);
@@ -438,8 +439,8 @@ async function fromPdf(file) {
     doc = await openPdf(file);
   } catch (e) {
     throw new ImportError(e && e.name === 'PasswordException'
-      ? `${file.name} is password protected.`
-      : `${file.name} couldn't be opened. It may be damaged.`);
+      ? tr`${file.name} is password protected.`
+      : tr`${file.name} couldn't be opened. It may be damaged.`);
   }
   try {
     const first = await renderPdfPage(doc, 0, 1300);
@@ -485,11 +486,11 @@ export async function importComic(file) {
   if (bookFormat) {
     const source = ext === 'prc' || ext === 'azw' ? 'MOBI' : ext.toUpperCase();
     const r = await fromBook(file, bookFormat, source);
-    if (!r) throw new ImportError(`${file.name} has nothing to read inside.`);
+    if (!r) throw new ImportError(tr`${file.name} has nothing to read inside.`);
     return r;
   }
   if (ext === 'pdf') return fromPdf(file);
-  throw new ImportError(`${file.name} isn't a comic or book file.`);
+  throw new ImportError(tr`${file.name} isn't a comic or book file.`);
 }
 
 // A .zip that holds comic files (or folders of comics) is treated like a folder.

@@ -6,28 +6,36 @@
 // wide, the iframe is made as wide as all of them, and turning a page slides it sideways.
 // Taps and swipes land on a clear layer above the iframe, which works the same on every browser.
 
+import { tr } from './i18n.js';
 import * as db from './db.js';
-import { openTextBook, loadChapter, fragOf } from './book.js';
+import { openTextBook, loadChapter, chapterBody, fragOf } from './book.js';
+import { offsetOf, rangeAt, indexText, textFrom, findIn } from './booktext.js';
 import { bookPrefs, BOOK_DEFAULTS, readerPref } from './settings.js';
 
 const THEMES = {
-  white: { label: 'White', bg: '#ffffff', fg: '#1c1c1c', muted: '#8a8a8a', link: '#1a5fb4', sel: 'rgba(26,95,180,.25)', recolor: false },
-  sepia: { label: 'Sepia', bg: '#f4ecd8', fg: '#433422', muted: '#958063', link: '#8a4b12', sel: 'rgba(138,75,18,.25)', recolor: true },
-  gray: { label: 'Gray', bg: '#3a3c3f', fg: '#e6e4df', muted: '#a09e99', link: '#a8c8ff', sel: 'rgba(168,200,255,.3)', recolor: true },
-  black: { label: 'Black', bg: '#000000', fg: '#cccccc', muted: '#6f6f6f', link: '#8ab4f8', sel: 'rgba(138,180,248,.3)', recolor: true },
+  white: { label: tr('White'), bg: '#ffffff', fg: '#1c1c1c', muted: '#8a8a8a', link: '#1a5fb4', sel: 'rgba(26,95,180,.25)', recolor: false },
+  sepia: { label: tr('Sepia'), bg: '#f4ecd8', fg: '#433422', muted: '#958063', link: '#8a4b12', sel: 'rgba(138,75,18,.25)', recolor: true },
+  gray: { label: tr('Gray'), bg: '#3a3c3f', fg: '#e6e4df', muted: '#a09e99', link: '#a8c8ff', sel: 'rgba(168,200,255,.3)', recolor: true },
+  black: { label: tr('Black'), bg: '#000000', fg: '#cccccc', muted: '#6f6f6f', link: '#8ab4f8', sel: 'rgba(138,180,248,.3)', recolor: true },
 };
 const FONTS = {
-  original: { label: 'Book', stack: null },
-  serif: { label: 'Serif', stack: '"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, Cambria, "Times New Roman", serif' },
-  sans: { label: 'Sans', stack: 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
-  rounded: { label: 'Rounded', stack: 'ui-rounded, "SF Pro Rounded", Nunito, "Varela Round", "Arial Rounded MT Bold", system-ui, sans-serif' },
-  mono: { label: 'Mono', stack: 'ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", "Courier New", monospace' },
+  original: { label: tr('Book'), stack: null },
+  serif: { label: tr('Serif'), stack: '"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, Cambria, "Times New Roman", serif' },
+  sans: { label: tr('Sans'), stack: 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
+  rounded: { label: tr('Rounded'), stack: 'ui-rounded, "SF Pro Rounded", Nunito, "Varela Round", "Arial Rounded MT Bold", system-ui, sans-serif' },
+  mono: { label: tr('Mono'), stack: 'ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", "Courier New", monospace' },
 };
 const SPACING = { tight: 1.3, normal: 1.55, loose: 1.85 };
 const MARGINS = { narrow: 12, normal: 24, wide: 42 };
 const SIZE_MIN = 60;
 const SIZE_MAX = 250;
 const SIZE_STEP = 10;
+
+const MAX_FOUND = 200;
+// Bookmarks can also come from a backup or another device, so only what makes sense is kept.
+const cleanMarks = (list) => (Array.isArray(list) ? list : [])
+  .filter((m) => m && Number.isInteger(m.ch) && m.ch >= 0 && (m.off == null || Number.isInteger(m.off)) && Number.isFinite(m.frac))
+  .map((m) => ({ ch: m.ch, off: m.off ?? null, frac: Math.min(1, Math.max(0, m.frac)), text: String(m.text || '').slice(0, 90), at: Number(m.at) || 0 }));
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -69,6 +77,11 @@ export class BookReader {
     this.tocPanel = $('bookToc');
     this.aaBtn = $('bookAaBtn');
     this.tocBtn = $('bookTocBtn');
+    this.findPanel = $('bookFind');
+    this.findBtn = $('bookFindBtn');
+    this.markBtn = $('bookMarkBtn');
+    this.marks = [];
+    this.tocTab = 'contents';
 
     this.isOpen = false;
     this.book = null;
@@ -84,6 +97,8 @@ export class BookReader {
     $('closeBook').addEventListener('click', () => this.onClose());
     this.aaBtn.addEventListener('click', () => this.togglePanel('aa'));
     this.tocBtn.addEventListener('click', () => this.togglePanel('toc'));
+    this.findBtn.addEventListener('click', () => this.togglePanel('find'));
+    this.markBtn.addEventListener('click', () => this.toggleMark());
     this.prevChBtn.addEventListener('click', () => { if (this.ch > 0) this.goTo(this.ch - 1, { end: true }); });
     this.nextChBtn.addEventListener('click', () => { if (this.ch < this.book.chapters.length - 1) this.goTo(this.ch + 1, {}); });
     this.backBtn.addEventListener('click', () => {
@@ -129,6 +144,9 @@ export class BookReader {
     this.keepAwake(readerPref.get('awake', false));
     this.closePanels();
     this.hideBack();
+    this.marks = cleanMarks(comic.marks);
+    this.tocTab = 'contents';
+    this.found = null;
     this.setChrome(true);
     this.applyColors();
     this.showLoading(true);
@@ -148,8 +166,12 @@ export class BookReader {
     book.chapters.forEach((c, i) => { this.byHref.set(c.href, i); this.byHref.set(c.href.toLowerCase(), i); });
     this.toc = book.toc.map((t) => ({ ...t, ch: this.chapterOf(t.href.split('#')[0]) })).filter((t) => t.ch >= 0);
 
-    const start = comic.done ? 0 : clamp(comic.lastPage || 0, 0, book.chapters.length - 1);
-    await this.goTo(start, { frac: comic.done ? 0 : comic.chPos || 0 });
+    // pos 1 is a book that was read to the end: start over. Otherwise go back to the saved place,
+    // also when a finished book is being read again.
+    this.ended = false;
+    const over = comic.pos >= 1;
+    const start = over ? 0 : clamp(comic.lastPage || 0, 0, book.chapters.length - 1);
+    await this.goTo(start, { frac: over ? 0 : comic.chPos || 0 });
   }
 
   close() {
@@ -159,6 +181,7 @@ export class BookReader {
     this.token = null;
     this.keepAwake(false);
     this.closePanels();
+    this.findToken = null;
     try {
       const d = this.frame.contentDocument;
       d?.head.replaceChildren();
@@ -177,7 +200,8 @@ export class BookReader {
   }
 
   // ---------- going to a place in the book ----------
-  // where: { frac } a fraction of the chapter, { end: true } its last page, { frag } an id in it.
+  // where: { frac } a fraction of the chapter, { end: true } its last page, { frag } an id in it,
+  // { off, len } a number of characters into it (and how many to highlight).
   async goTo(ch, where = {}) {
     if (!this.book) return;
     ch = clamp(ch, 0, this.book.chapters.length - 1);
@@ -197,6 +221,7 @@ export class BookReader {
     this.showLoading(false);
     this.updateChapterButtons();
     if (where.frag && this.placeFragment(where.frag)) return;
+    if (where.off != null && this.placeOffset(where)) return;
     if (where.end) this.setFrac(1);
     else this.setFrac(where.frac || 0);
   }
@@ -210,7 +235,7 @@ export class BookReader {
     d.body.replaceChildren();
     const styleEl = d.createElement('style');
     if (!data) {
-      d.body.append(Object.assign(d.createElement('p'), { textContent: 'This part of the book couldn\'t be opened.' }));
+      d.body.append(Object.assign(d.createElement('p'), { textContent: tr('This part of the book couldn\'t be opened.') }));
     } else {
       const src = data.doc;
       for (const name of ['class', 'style']) {
@@ -297,6 +322,7 @@ pre { white-space:pre-wrap !important; overflow-wrap:anywhere; }
 table { max-width:100% !important; }
 [style*="position: fixed"], [style*="position:fixed"] { position:static !important; }
 ::selection { background:${t.sel}; }
+::highlight(found) { background-color:#ffd54a; color:#1c1c1c; }
 html body p.empty { margin:0 !important; }
 html body .poem { margin:1em 0 1em 2em; }
 html body .epigraph { margin:1em 0 1em 25%; font-style:italic; }
@@ -422,6 +448,73 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     return true;
   }
 
+  placeOffset({ off, len = 0 }) {
+    const range = rangeAt(this.doc.body, off, len);
+    const at = range && this.locate(range);
+    if (!at) return false;
+    this.place(at);
+    if (len) this.highlight(range);
+    return true;
+  }
+  // Marks the words that were searched for (browsers without this feature just go to the page).
+  highlight(range) {
+    try {
+      const w = this.doc.defaultView;
+      w.CSS.highlights.set('found', new w.Highlight(range));
+    } catch { /* not supported */ }
+  }
+
+  // ---------- bookmarks ----------
+  // Which bookmarks are on the page (or the part of the chapter) on screen now.
+  marksHere() {
+    return this.marks.filter((m) => {
+      if (m.ch !== this.ch) return false;
+      const range = m.off == null ? null : rangeAt(this.doc.body, m.off);
+      const at = range && this.locate(range);
+      if (this.scroll) {
+        const top = at ? this.sheet.offsetTop + at.top - this.g.top : m.frac * this.maxScroll();
+        return top >= this.clip.scrollTop - 4 && top < this.clip.scrollTop + this.clip.clientHeight * 0.8;
+      }
+      return (at ? at.page : Math.round(m.frac * (this.pages - 1))) === this.page;
+    });
+  }
+  toggleMark() {
+    if (!this.doc || !this.book) return;
+    const here = this.marksHere();
+    if (here.length) this.marks = this.marks.filter((m) => !here.includes(m));
+    else {
+      const body = this.doc.body;
+      const top = this.captureAnchor();
+      let off = top ? offsetOf(body, top) : null;
+      // On a page with only a picture there's no text to hold on to: use the fraction instead.
+      const at = off != null && rangeAt(body, off);
+      const spot = at && this.locate(at);
+      if (!spot || (!this.scroll && spot.page !== this.page)) off = null;
+      const text = off == null ? '' : textFrom(indexText(body), off, 80);
+      this.marks = [...this.marks, { ch: this.ch, off, frac: this.chapterFrac(), text, at: Date.now() }]
+        .sort((a, b) => a.ch - b.ch || a.frac - b.frac);
+    }
+    this.saveMarks();
+  }
+  saveMarks() {
+    const { marks } = this;
+    db.update('comics', this.comic.id, (c) => ({ ...c, marks })).catch((e) => console.warn(e));
+    this.updateMark();
+  }
+  updateMark() {
+    const on = this.marksHere().length > 0;
+    this.markBtn.setAttribute('aria-pressed', String(on));
+    this.markBtn.setAttribute('aria-label', on ? tr('Remove the bookmark') : tr('Bookmark this page'));
+  }
+  // Goes somewhere far away, leaving a Back button to return.
+  jump(ch, where) {
+    this.closePanels();
+    this.backTo = { ch: this.ch, frac: this.chapterFrac() };
+    this.backTurns = 0;
+    this.backBtn.hidden = false;
+    this.goTo(ch, where);
+  }
+
   // ---------- position ----------
   maxScroll() { return Math.max(0, this.clip.scrollHeight - this.clip.clientHeight); }
 
@@ -468,6 +561,7 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
 
   moved() {
     this.updateBar();
+    this.updateMark();
     this.saveProgress();
   }
 
@@ -491,7 +585,7 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     const left = this.pages - 1 - this.page;
     this.pageEl.textContent = this.scroll ? '' : `${this.page + 1} / ${this.pages}`;
     this.statusLeft.textContent = title;
-    this.statusRight.textContent = this.scroll ? '' : (left ? `${left} ${left === 1 ? 'page' : 'pages'} left in chapter` : `${pct}%`);
+    this.statusRight.textContent = this.scroll ? '' : (left ? tr`${left} ${tr(left === 1 ? 'page' : 'pages')} left in chapter` : `${pct}%`);
   }
 
   updateChapterButtons() {
@@ -499,7 +593,7 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     this.prevChBtn.hidden = !this.scroll || this.ch <= 0;
     this.nextChBtn.hidden = !this.scroll;
     if (this.ch > 0) this.prevChBtn.textContent = `‹  ${this.chapterTitle(this.ch - 1)}`;
-    this.nextChBtn.textContent = this.ch < n - 1 ? `Next: ${this.chapterTitle(this.ch + 1)}  ›` : 'The end';
+    this.nextChBtn.textContent = this.ch < n - 1 ? tr`Next: ${this.chapterTitle(this.ch + 1)}  ›` : tr('The end');
     this.nextChBtn.disabled = this.ch >= n - 1;
   }
 
@@ -510,9 +604,11 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     const chPos = this.chapterFrac();
     const pos = this.overall();
     const done = this.atEnd();
-    this.saveTimer = setTimeout(async () => {
-      const c = await db.get('comics', id);
-      if (c) await db.put('comics', { ...c, lastPage: ch, chPos, pos: done ? 1 : pos, done: c.done || done });
+    if (done) this.ended = true;
+    // Flipping back a few pages after finishing isn't reading it again.
+    const over = done || (this.ended && pos >= 0.9);
+    this.saveTimer = setTimeout(() => {
+      db.update('comics', id, (c) => ({ ...c, lastPage: ch, chPos, pos: over ? 1 : pos, done: c.done || done })).catch((e) => console.warn(e));
     }, 400);
   }
 
@@ -678,22 +774,24 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
   }
 
   // ---------- panels: text settings (Aa) and contents ----------
-  panelOpen() { return !this.panel.hidden || !this.tocPanel.hidden; }
+  panelOpen() { return !this.panel.hidden || !this.tocPanel.hidden || !this.findPanel.hidden; }
   closePanels() {
     this.panel.hidden = true;
     this.tocPanel.hidden = true;
+    this.findPanel.hidden = true;
+    this.findBtn.setAttribute('aria-expanded', 'false');
     this.aaBtn.setAttribute('aria-expanded', 'false');
     this.tocBtn.setAttribute('aria-expanded', 'false');
   }
   togglePanel(which) {
-    const target = which === 'aa' ? this.panel : this.tocPanel;
+    const [target, button] = { aa: [this.panel, this.aaBtn], toc: [this.tocPanel, this.tocBtn], find: [this.findPanel, this.findBtn] }[which];
     const wasOpen = !target.hidden;
     this.closePanels();
     if (wasOpen) return;
-    if (which === 'aa') this.drawPanel(); else this.drawToc();
+    ({ aa: () => this.drawPanel(), toc: () => this.drawToc(), find: () => this.drawFind() })[which]();
     target.hidden = false;
-    (which === 'aa' ? this.aaBtn : this.tocBtn).setAttribute('aria-expanded', 'true');
-    target.querySelector('[aria-checked="true"], button')?.focus();
+    button.setAttribute('aria-expanded', 'true');
+    target.querySelector('input[type=search], [aria-checked="true"], button')?.focus();
   }
 
   drawPanel() {
@@ -712,12 +810,12 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     };
     const row = (label, control) => el('div', { class: 'bk-row' }, el('span', { class: 'bk-label' }, label), control);
     const size = el('div', { class: 'bk-size' },
-      el('button', { type: 'button', class: 'bk-step small', 'aria-label': 'Smaller text', disabled: p.size <= SIZE_MIN ? '' : false,
+      el('button', { type: 'button', class: 'bk-step small', 'aria-label': tr('Smaller text'), disabled: p.size <= SIZE_MIN ? '' : false,
         onclick: () => this.setPref('size', clamp(p.size - SIZE_STEP, SIZE_MIN, SIZE_MAX)) }, 'A'),
       el('span', { class: 'bk-size-val', 'aria-live': 'polite' }, `${p.size}%`),
-      el('button', { type: 'button', class: 'bk-step big', 'aria-label': 'Bigger text', disabled: p.size >= SIZE_MAX ? '' : false,
+      el('button', { type: 'button', class: 'bk-step big', 'aria-label': tr('Bigger text'), disabled: p.size >= SIZE_MAX ? '' : false,
         onclick: () => this.setPref('size', clamp(p.size + SIZE_STEP, SIZE_MIN, SIZE_MAX)) }, 'A'));
-    const swatches = el('div', { class: 'bk-swatches', role: 'radiogroup', 'aria-label': 'Page color' },
+    const swatches = el('div', { class: 'bk-swatches', role: 'radiogroup', 'aria-label': tr('Page color') },
       Object.entries(THEMES).map(([id, t]) => el('button', {
         type: 'button', role: 'radio', 'aria-checked': String(id === theme), 'aria-label': t.label, title: t.label,
         style: `--sw-bg:${t.bg};--sw-fg:${t.fg}`, onclick: () => this.setPref('theme', id),
@@ -725,29 +823,37 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
     const wide = this.stage.clientWidth >= 800;
 
     this.panel.replaceChildren(
-      el('div', { class: 'bk-head' }, el('h2', {}, 'Text'),
-        el('button', { type: 'button', class: 'bk-close', 'aria-label': 'Close', onclick: () => this.closePanels() }, '×')),
-      row('Size', size),
-      row('Font', seg('Font', 'font', Object.entries(FONTS).map(([k, f]) => [k, f.label]), p.font,
+      el('div', { class: 'bk-head' }, el('h2', {}, tr('Text')),
+        el('button', { type: 'button', class: 'bk-close', 'aria-label': tr('Close'), onclick: () => this.closePanels() }, '×')),
+      row(tr('Size'), size),
+      row(tr('Font'), seg(tr('Font'), 'font', Object.entries(FONTS).map(([k, f]) => [k, f.label]), p.font,
         (k) => (FONTS[k].stack ? `font-family:${FONTS[k].stack}` : ''))),
-      row('Line spacing', seg('Line spacing', 'spacing', [['tight', 'Tight'], ['normal', 'Normal'], ['loose', 'Loose']], p.spacing)),
-      row('Margins', seg('Margins', 'margins', [['narrow', 'Narrow'], ['normal', 'Normal'], ['wide', 'Wide']], p.margins)),
-      row('Alignment', seg('Alignment', 'align', [['original', 'Book'], ['left', 'Left'], ['justify', 'Justified']], p.align)),
-      row('Page color', swatches),
-      row('Layout', seg('Layout', 'layout', [['pages', 'Pages'], ['scroll', 'Scroll']], p.layout)),
-      wide && !this.scroll && row('Two columns', seg('Two columns', 'columns', [[true, 'On'], [false, 'Off']], p.columns)),
+      row(tr('Line spacing'), seg(tr('Line spacing'), 'spacing', [['tight', tr('Tight')], ['normal', tr('Normal')], ['loose', tr('Loose')]], p.spacing)),
+      row(tr('Margins'), seg(tr('Margins'), 'margins', [['narrow', tr('Narrow')], ['normal', tr('Normal')], ['wide', tr('Wide')]], p.margins)),
+      row(tr('Alignment'), seg(tr('Alignment'), 'align', [['original', tr('Book')], ['left', tr('Left')], ['justify', tr('Justified')]], p.align)),
+      row(tr('Page color'), swatches),
+      row(tr('Layout'), seg(tr('Layout'), 'layout', [['pages', tr('Pages')], ['scroll', tr('Scroll')]], p.layout)),
+      wide && !this.scroll && row(tr('Two columns'), seg(tr('Two columns'), 'columns', [[true, tr('On')], [false, tr('Off')]], p.columns)),
       el('button', { type: 'button', class: 'bk-reset', onclick: () => {
         for (const k of Object.keys(BOOK_DEFAULTS)) if (k !== 'theme') bookPrefs.set(k, BOOK_DEFAULTS[k]);
         this.setPref('theme', BOOK_DEFAULTS.theme);
-      } }, 'Reset text settings'),
+      } }, tr('Reset text settings')),
     );
   }
 
   drawToc() {
+    const tabs = el('div', { class: 'bk-seg', role: 'radiogroup', 'aria-label': tr('Show') },
+      [['contents', tr('Contents')], ['marks', this.marks.length ? tr`Bookmarks (${this.marks.length})` : tr('Bookmarks')]].map(([id, text]) => el('button', {
+        type: 'button', role: 'radio', 'aria-checked': String(id === this.tocTab),
+        onclick: () => { this.tocTab = id; this.drawToc(); this.tocPanel.querySelector('[aria-checked="true"]').focus(); },
+      }, text)));
+    const close = el('button', { type: 'button', class: 'bk-close', 'aria-label': tr('Close'), onclick: () => this.closePanels() }, '×');
+    const head = el('div', { class: 'bk-head' }, tabs, close);
+    if (this.tocTab === 'marks') { this.tocPanel.replaceChildren(head, this.markList()); return; }
     const list = el('ol', { class: 'bk-toc-list' });
     const entries = this.toc.length
       ? this.toc
-      : this.book.chapters.map((c, i) => ({ title: `Part ${i + 1}`, href: c.href, depth: 0, ch: i }));
+      : this.book.chapters.map((c, i) => ({ title: tr`Part ${i + 1}`, href: c.href, depth: 0, ch: i }));
     let current = null;
     for (const t of entries) if (t.ch <= this.ch) current = t;
     for (const t of entries) {
@@ -757,11 +863,67 @@ html body hr { border-color:${t.muted} !important; background-color:${t.muted} !
         onclick: () => { this.closePanels(); this.hideBack(); this.goTo(t.ch, { frag: fragOf(t.href) }); },
       }, t.title)));
     }
-    this.tocPanel.replaceChildren(
-      el('div', { class: 'bk-head' }, el('h2', {}, 'Contents'),
-        el('button', { type: 'button', class: 'bk-close', 'aria-label': 'Close', onclick: () => this.closePanels() }, '×')),
-      list);
+    this.tocPanel.replaceChildren(head, list);
     setTimeout(() => list.querySelector('.current')?.scrollIntoView({ block: 'center' }), 0);
+  }
+
+  placeLabel(ch, frac) {
+    const size = this.book.chapters[ch]?.size || 0;
+    return `${this.chapterTitle(ch)}, ${Math.round(((this.cum[ch] + frac * size) / this.total) * 100)}%`;
+  }
+  markList() {
+    if (!this.marks.length) return el('p', { class: 'bk-note' }, tr('No bookmarks yet. Tap the ribbon at the top to mark the page you\'re on.'));
+    return el('ul', { class: 'bk-toc-list' }, this.marks.map((m) => el('li', { class: 'bk-mark' },
+      el('button', { type: 'button', onclick: () => this.jump(m.ch, m.off == null ? { frac: m.frac } : { off: m.off }) },
+        m.text || tr('Picture'), el('small', {}, this.placeLabel(m.ch, m.frac))),
+      el('button', { type: 'button', class: 'bk-remove', 'aria-label': tr`Remove the bookmark "${m.text || tr('Picture')}"`, onclick: () => {
+        this.marks = this.marks.filter((x) => x !== m);
+        this.saveMarks();
+        this.drawToc();
+        this.tocPanel.querySelector('[aria-checked="true"]').focus();
+      } }, '×'))));
+  }
+
+  // ---------- searching the book ----------
+  drawFind() {
+    // Opening the panel again shows the last search, to go on to the next result.
+    if (this.found && this.found.book === this.book) return;
+    const input = el('input', { type: 'search', placeholder: tr('Search in this book'), 'aria-label': tr('Search in this book'), autocomplete: 'off', enterkeyhint: 'search',
+      oninput: () => { clearTimeout(this.findTimer); this.findTimer = setTimeout(() => this.find(input.value), 300); },
+      onkeydown: (e) => {
+        if (e.key === 'Escape') { this.closePanels(); this.findBtn.focus(); }
+        if (e.key === 'Enter') { input.blur(); }
+      } });
+    const status = el('p', { class: 'bk-note', role: 'status' });
+    const list = el('ol', { class: 'bk-toc-list' });
+    this.found = { book: this.book, status, list, texts: new Map() };
+    this.findPanel.replaceChildren(
+      el('div', { class: 'bk-head' }, el('div', { class: 'bk-find' }, input),
+        el('button', { type: 'button', class: 'bk-close', 'aria-label': tr('Close'), onclick: () => this.closePanels() }, '×')),
+      status, list);
+  }
+  async find(query) {
+    const { book, status, list, texts } = this.found;
+    const token = (this.findToken = Symbol('search'));
+    query = query.trim();
+    list.replaceChildren();
+    if (query.length < 2) { status.textContent = query ? tr('Type at least two letters.') : ''; return; }
+    let count = 0;
+    for (let ch = 0; ch < book.chapters.length && count < MAX_FOUND; ch++) {
+      status.textContent = tr`Searching… ${count} found`;
+      if (!texts.has(ch)) {
+        const text = await chapterBody(book, ch).then(indexText).catch((e) => { console.warn(e); return { shown: '', folded: '', at: [] }; });
+        if (token !== this.findToken) return;
+        texts.set(ch, text);
+        await wait(0); // a long book takes a while: let taps and typing through
+      }
+      if (token !== this.findToken) return;
+      const hits = findIn(texts.get(ch), query, MAX_FOUND - count);
+      count += hits.length;
+      list.append(...hits.map((h) => el('li', {}, el('button', { type: 'button', onclick: () => this.jump(ch, { off: h.off, len: h.len }) },
+        h.before, el('mark', {}, h.match), h.after, el('small', {}, this.chapterTitle(ch))))));
+    }
+    status.textContent = count >= MAX_FOUND ? tr`Showing the first ${MAX_FOUND}.` : count ? tr`${count} found` : tr`Nothing matches "${query}".`;
   }
 
   // Keeps the screen from dimming while reading (where the browser allows it).

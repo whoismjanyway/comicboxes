@@ -1,5 +1,6 @@
 // QR codes for pairing two devices: drawing them and reading them with the camera.
 // Both libraries are bundled in vendor/qr and loaded only when needed, so they work offline.
+import { tr } from './i18n.js';
 
 const loaded = new Map();
 function loadScript(src) {
@@ -16,7 +17,7 @@ function loadScript(src) {
 }
 
 // An <svg> QR code. Always black on white, whatever the theme, so every camera can read it.
-export async function qrSvg(text, label = 'Pairing code') {
+export async function qrSvg(text, label = tr('Pairing code')) {
   await loadScript('vendor/qr/qrcode.js');
   const qr = window.qrcode(0, 'M');
   qr.addData(text, 'Byte');
@@ -40,14 +41,14 @@ export async function qrSvg(text, label = 'Pairing code') {
 
 // Opens the back camera (any camera on laptops). Throws a friendly error if it can't.
 export async function openCamera() {
-  if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser can\'t use the camera.');
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error(tr('This browser can\'t use the camera.'));
   try {
     return await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
   } catch (e) {
     if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
-      throw new Error('Camera access is off. Allow the camera for Comic Boxes in your browser or phone settings, or use a text code.');
+      throw new Error(tr('Camera access is off. Allow the camera for Comic Boxes in your browser or phone settings, or use a text code.'));
     }
-    throw new Error('No camera found. Use a text code instead.');
+    throw new Error(tr('No camera found. Use a text code instead.'));
   }
 }
 

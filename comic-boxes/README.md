@@ -14,14 +14,20 @@ boxes (for example a *Fantastic Four* box inside a *Marvel* box).
   where you pick the **font, text size, line spacing, margins, alignment and page color**
   (white, sepia, gray or black), and turn pages or scroll.
 - Boxes show the covers of the comics inside them peeking out, plus divider tabs for the boxes inside.
-- Issues hang in their bags on a slatwall, with a sticker showing **NEW**, the page you're on, or **READ**.
+- Issues and boxes stand on shelves. The shelf edge under each cover shows how far you've read, and the
+  label says if it's **New**, **Read** or which page you're on.
 - **Black or white theme** with the switch at the top. It remembers your choice.
 - Reader with **pinch-to-zoom**, **double-tap zoom**, swipe or tap to turn pages, a page slider,
   **two-page view** on tablets in landscape, and **Manga** (right-to-left) mode.
+- **Panel by panel**: fills the screen with one panel at a time, and **bubble zoom** enlarges the speech balloons.
+  Both are worked out on your device, without internet.
 - **Sharp pages**: every page is drawn at your screen's exact resolution, and again when you zoom in.
 - **Search** your whole library, see **all pages** of a comic at a glance, and go straight to the **next issue** at the end.
-- **Keep reading** row on the home screen picks up where you stopped.
+- **Keep reading** at the top of the home screen is a box with everything you've started and the next issue
+  after one you finished. The last one you had open is pulled up; tap another to pull it up instead.
+- Every box says how many issues you've read, with a button for the one to open now.
 - **Settings** page: reorder or hide home sections, sorting, cover size, theme and reader options.
+- In **English and Spanish**, following the device's language. **Settings → Look → Language** changes it.
 - Works fully offline. Comics are stored only on the device. Nothing is uploaded anywhere.
 
 ---
@@ -37,11 +43,14 @@ comic-boxes/
     ├── index.html
     ├── css/styles.css      ← look and feel, both themes
     ├── js/app.js           ← boxes, issues, menus, theme switch
+    ├── js/i18n.js, es.js   ← the app's language, and its texts in Spanish
     ├── js/importer.js      ← adding files and folders (folders → boxes)
     ├── js/comic.js         ← reading every comic format
     ├── js/reader.js        ← the reader: paging and zoom
     ├── js/sharp.js, sharp-worker.js  ← drawing pages at the screen's exact resolution
     ├── js/book.js          ← opening books: EPUB, MOBI, FB2, TXT
+    ├── js/booktext.js      ← finding text in a book, and exact places for bookmarks
+    ├── js/guide.js, panels.js, panels-worker.js  ← panel by panel and bubble zoom
     ├── js/bookreader.js    ← the book reader: fonts, text size, colors, pages or scroll
     ├── js/db.js            ← on-device storage (IndexedDB)
     ├── js/share.js         ← Send to / receive from another device: the screens
@@ -257,6 +266,8 @@ Downloads folder over USB.
   take you back up. Android's back button works too.
 - Tap **⋯** on a box or issue to **rename**, **move to another box**, **mark as read/unread**,
   or **delete**. (Right-click or long-press on Android also opens this menu.)
+- **Select several** in that menu picks more boxes and issues to move, mark or delete together.
+- When you move something, you can create the new box right there.
 - Deleting a box deletes everything inside it.
 
 ### Black or white theme
@@ -274,7 +285,7 @@ Tap the **gear** button at the top. Everything here is saved on the device.
 - **Inside a box:** choose whether the boxes inside it or its issues come first.
 - **Look:** White, Black or Match device theme, and Small / Medium / Large covers.
 - **Sorting:** issues by name, newest added or last read; boxes by name or newest.
-- **Reader:** page sharpness (Soft, Normal or Extra), Manga mode by default, two-page view, tap the edges to turn pages, and keep the
+- **Reader:** page sharpness (Soft, Normal or Extra), panel by panel, bubble zoom, Manga mode by default, two-page view, tap the edges to turn pages, and keep the
   screen on while reading.
 - **Library:** see how much space your comics use, mark everything as unread, reset settings,
   or delete everything.
@@ -293,11 +304,19 @@ Tap the **gear** button at the top. Everything here is saved on the device.
 | All-pages button (four squares) | See small pictures of every page and jump to one |
 | Full-screen button | Hide the browser (computers, Android and iPad) |
 | Turn past the last page | Go to the next issue in the box |
-| Two-page button | Two pages side by side (tablets and wide screens, landscape) |
+| Panel-by-panel button | Fill the screen with one panel at a time. Tap the edges, swipe or use the arrow keys to go on; very wide panels are shown in parts. Double-tap to see the whole page, and again to go back to the panel |
+| Bubble zoom button (balloon) | Tap a speech balloon to enlarge it. The edges or the arrow keys go through all of them, and a swipe turns the page. With panel by panel also on, each panel is followed by its balloons |
+| Two-page button | Two pages side by side (tablets and wide screens, landscape). A double page scanned as one picture is shown alone |
 | **Manga** | Read right to left |
 
-On a computer: arrow keys turn pages, `+` / `-` zoom, `0` resets zoom, `G` shows all pages, `F` is full screen, `Home` / `End` jump to the first or last page,
+On a computer: arrow keys turn pages, `+` / `-` zoom, `0` resets zoom, `G` shows all pages, `V` is panel by panel, `B` is bubble zoom, `F` is full screen, `Home` / `End` jump to the first or last page,
 mouse wheel or trackpad pinch zooms, `Esc` goes back.
+
+Panels and balloons are found by looking at the drawing, so on some pages the app can miss one or join two
+panels. If a page has no clear panels, it's shown whole.
+
+Your place is saved as you read. That includes comics and books you already finished: open one again,
+leave it halfway, and it comes back to that page and to **Keep reading**, still marked **READ**.
 
 ### Reading books
 
@@ -307,7 +326,9 @@ EPUB, MOBI, FB2 and TXT books open in a book reader, where the text flows to fit
 |---|---|
 | Swipe left / right, or tap the right or left edge | Next / previous page |
 | Tap the middle | Show or hide the controls |
-| **Contents** button (the list) | Jump to a chapter |
+| **Contents** button (the list) | Jump to a chapter, or see your bookmarks |
+| Ribbon button | Bookmark this page; tap again to remove it |
+| Search button | Find words anywhere in the book |
 | **Aa** button | Change how the text looks (below) |
 | Slider at the bottom | Jump anywhere in the book |
 | Tap a link or footnote | Go there; **Back** returns to where you were |

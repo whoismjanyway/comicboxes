@@ -1,23 +1,23 @@
 // Makes the app open and work without internet, and controls when it uses the internet at all.
 //
-// Your comics never use the internet: they're stored on the device (IndexedDB). The only thing
-// this file ever downloads is the app's own files (about 4 MB), and only:
+// Comics are never uploaded or downloaded: they're only on the device. The only thing this file
+// ever downloads is the app's own files (about 4 MB), and only:
 //   - "Only when I tap" (default): never by itself. Updates happen when you tap
 //     Settings > Check for updates, so you can do it on Wi-Fi.
 //   - "Automatic": checks for updates when the app opens. On Android it waits for Wi-Fi;
 //     iPhones don't tell web apps whether they're on Wi-Fi or mobile data.
 //
 // Bump VERSION whenever you change any file in www/ so devices can pick up the update.
-const VERSION = 'comic-boxes-v13';
+const VERSION = 'comic-boxes-v21';
 const META = 'comic-boxes-meta'; // settings shared with the page: { updates, approvedUntil }
 
 const APP_FILES = [
   './', 'index.html', 'css/styles.css', 'manifest.webmanifest',
-  'js/app.js', 'js/db.js', 'js/comic.js', 'js/importer.js', 'js/reader.js', 'js/sharp.js', 'js/sharp-worker.js', 'js/settings.js', 'js/zip.js', 'js/rar.js',
-  'js/qr.js', 'js/transfer.js', 'js/share.js', 'js/relay.js', 'js/backup.js', 'js/book.js', 'js/bookreader.js',
+  'js/app.js', 'js/i18n.js', 'js/es.js', 'js/db.js', 'js/comic.js', 'js/importer.js', 'js/reader.js', 'js/sharp.js', 'js/sharp-worker.js', 'js/guide.js', 'js/panels.js', 'js/panels-worker.js', 'js/settings.js', 'js/zip.js', 'js/rar.js',
+  'js/qr.js', 'js/transfer.js', 'js/share.js', 'js/relay.js', 'js/backup.js', 'js/book.js', 'js/booktext.js', 'js/bookreader.js',
 ];
 const STATIC_FILES = [
-  'fonts/BarlowCondensed-SemiBold.woff', 'fonts/BarlowCondensed-ExtraBold.woff', 'fonts/PermanentMarker.woff',
+  'fonts/BarlowCondensed-SemiBold.woff', 'fonts/Barlow-400.woff2', 'fonts/Barlow-500.woff2', 'fonts/Barlow-600.woff2', 'fonts/PermanentMarker.woff',
   'vendor/jszip.min.js', 'vendor/qr/qrcode.js', 'vendor/qr/jsQR.js',
   'vendor/libarchive/libarchive.js', 'vendor/libarchive/worker-bundle.js', 'vendor/libarchive/libarchive.wasm',
   'vendor/pdfjs/pdf.min.js', 'vendor/pdfjs/pdf.worker.min.js',

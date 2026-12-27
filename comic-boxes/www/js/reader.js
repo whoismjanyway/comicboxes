@@ -1,6 +1,8 @@
+import { tr } from './i18n.js';
 import * as db from './db.js';
 import { openBook } from './comic.js';
 import { drawSharp, byBrowser, forgetPages } from './sharp.js';
+import { readPanels, makeSteps } from './guide.js';
 import * as settings from './settings.js';
 
 const MAX_ZOOM = 6;
@@ -16,10 +18,11 @@ const prefs = {
 };
 
 export class Reader {
-  constructor({ onClose, findNext, onNext }) {
+  constructor({ onClose, findNext, onNext, say }) {
     this.onClose = onClose;
     this.findNext = findNext; // (comic) => the issue after it in the same box, or null
     this.onNext = onNext;     // (comic) => open it
+    this.say = say;           // (text) => show a short message
     this.root = document.getElementById('reader');
     this.stage = document.getElementById('stage');
     this.pagesEl = document.getElementById('pages');
@@ -33,10 +36,19 @@ export class Reader {
     this.titleEl = document.getElementById('readerTitle');
     this.spreadBtn = document.getElementById('spreadBtn');
     this.dirBtn = document.getElementById('dirBtn');
+    this.panelsBtn = document.getElementById('panelsBtn');
+    this.bubblesBtn = document.getElementById('bubblesBtn');
+    this.shadeEl = document.getElementById('shade');
+    this.bubbleEl = document.getElementById('bubble');
 
     this.isOpen = false;
     this.data = new Map();   // page number -> { blob, url, img } (promises)
     this.fits = new Map();   // page + size -> { promise, canvas }: pages drawn at screen size
+    this.wide = new Set();   // pages wider than tall, found as pages are opened
+    this.guides = new Map(); // page + direction -> its panels and balloons (promise)
+    this.steps = [];         // panels and balloons on screen, in reading order; null = being looked for
+    this.at = -1;            // the step on screen; -1 = the whole page
+    this.free = false;       // panel by panel, but zoomed or moved by hand
     this.view = [];          // what's on screen: [{ i, el, img, blob, x, y, w, h }]
     this.saving = Promise.resolve();
     this.scale = 1; this.tx = 0; this.ty = 0;
@@ -47,8 +59,10 @@ export class Reader {
     document.getElementById('closeReader').addEventListener('click', () => this.onClose());
     this.spreadBtn.addEventListener('click', () => { this.spread = !this.spread; prefs.set('spread', this.spread); this.syncButtons(); this.show(this.page); });
     this.dirBtn.addEventListener('click', () => { this.rtl = !this.rtl; prefs.set('rtl', this.rtl); this.syncButtons(); this.show(this.page); });
+    this.panelsBtn.addEventListener('click', () => this.setMode('panels', !this.panels));
+    this.bubblesBtn.addEventListener('click', () => this.setMode('bubbles', !this.bubbles));
     this.slider.addEventListener('input', () => { this.pageNum.textContent = `${this.slider.value} / ${this.count}`; });
-    this.slider.addEventListener('change', () => this.show(this.viewStart(+this.slider.value - 1)));
+    this.slider.addEventListener('change', () => this.show(+this.slider.value - 1));
 
     this.gridBtn.addEventListener('click', () => (this.gridEl.hidden ? this.openGrid() : this.closeGrid()));
     this.fullBtn.addEventListener('click', () => this.toggleFull());
@@ -60,7 +74,7 @@ export class Reader {
     this.stage.addEventListener('pointercancel', (e) => this.up(e));
     this.stage.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     window.addEventListener('keydown', (e) => this.key(e));
-    window.addEventListener('resize', () => { if (this.isOpen && this.archive) this.show(this.viewStart(this.page)); });
+    window.addEventListener('resize', () => { if (this.isOpen && this.archive) this.show(this.page, { keep: this.steps?.[this.at] }); });
   }
 
   // ---------- open / close ----------
@@ -71,14 +85,18 @@ export class Reader {
     // Defaults may have changed in Settings since the last comic.
     this.spread = prefs.get('spread', true);
     this.rtl = prefs.get('rtl', false);
+    this.panels = prefs.get('panels', false);
+    this.bubbles = prefs.get('bubbles', false);
     this.tapTurn = prefs.get('tapTurn', true);
     this.keepAwake(prefs.get('awake', false));
     this.sharpen = SHARPEN[settings.get('sharpness')] ?? SHARPEN.normal;
     this.comic = comic;
+    this.wide.clear();
+    this.ended = false;      // whether the last page was reached since opening
     this.isOpen = true;
     this.root.hidden = false;
     this.titleEl.textContent = comic.name;
-    this.pagesEl.replaceChildren(Object.assign(document.createElement('div'), { className: 'loading', textContent: 'Opening…' }));
+    this.pagesEl.replaceChildren(Object.assign(document.createElement('div'), { className: 'loading', textContent: tr('Opening…') }));
     this.setChrome(true);
     this.syncButtons();
     this.hideEnd();
@@ -92,8 +110,7 @@ export class Reader {
     if (!book.count) throw new Error('no pages');
     this.count = this.archive.count;
     this.slider.max = this.count;
-    const start = comic.done ? 0 : Math.min(comic.lastPage || 0, this.count - 1);
-    await this.show(this.viewStart(start));
+    await this.show(comic.lastPage || 0);
   }
 
   close() {
@@ -119,6 +136,8 @@ export class Reader {
     this.data.clear();
     for (const f of this.fits.values()) this.dropFit(f);
     this.fits.clear();
+    this.guides.clear();
+    this.clearSteps();
     this.clearDetail();
     this.view = [];
     this.pagesEl.replaceChildren();
@@ -155,13 +174,32 @@ export class Reader {
     return this.spread && window.innerWidth > window.innerHeight && window.innerWidth >= 700;
   }
   // In two-page view the cover sits alone, then pages pair up: [1] [2 3] [4 5] ...
+  // A double page scanned as one wide picture also sits alone, and pairs start again after it.
   viewStart(p) {
     if (!this.spreadActive() || p <= 0) return Math.max(0, p);
-    return p - ((p - 1) % 2);
+    if (this.wide.has(p)) return p;
+    let first = 1;
+    for (const w of this.wide) if (w < p) first = Math.max(first, w + 1);
+    return p - ((p - first) % 2);
   }
   viewPages(start) {
-    if (!this.spreadActive() || start === 0) return [start];
+    if (!this.spreadActive() || start === 0 || this.wide.has(start) || this.wide.has(start + 1)) return [start];
     return [start, start + 1].filter((i) => i < this.count);
+  }
+  // Loads the pages of the view that has page p. A page turns out to be wide only once it's
+  // open, and that can change which pages go together, so this repeats until it settles.
+  async loadView(p) {
+    for (;;) {
+      const start = this.viewStart(p);
+      const idx = this.viewPages(start);
+      const datas = await Promise.all(idx.map((i) => this.pageImage(i)));
+      idx.forEach((i, n) => {
+        const { img } = datas[n];
+        if (img && img.naturalWidth > img.naturalHeight * 1.1) this.wide.add(i);
+      });
+      const again = this.viewStart(p);
+      if (again === start && this.viewPages(again).length === idx.length) return { start, idx, datas };
+    }
   }
 
   // Reads a page out of the comic. Never fails: a damaged page comes back as { bad: true }.
@@ -179,7 +217,7 @@ export class Reader {
     d.loading ??= (async () => {
       const img = new Image();
       img.src = d.url;
-      img.alt = `Page ${i + 1}`;
+      img.alt = tr`Page ${i + 1}`;
       img.draggable = false;
       await img.decode().catch(() => img.complete || new Promise((r) => { img.onload = img.onerror = r; }));
       if (img.naturalWidth) d.img = img; else d.bad = true;
@@ -226,6 +264,7 @@ export class Reader {
     for (const [i, d] of this.data) {
       if (Math.abs(i - keep) > far) { d.then((x) => x.url && URL.revokeObjectURL(x.url)); this.data.delete(i); }
     }
+    for (const k of this.guides.keys()) if (Math.abs(parseInt(k, 10) - keep) > far) this.guides.delete(k);
     const wanted = new Set(this.view.map((p) => `${p.i}:${Math.round(p.w * dpr())}x${Math.round(p.h * dpr())}`));
     for (const [k, f] of this.fits) {
       if (wanted.has(k)) continue;
@@ -233,23 +272,27 @@ export class Reader {
     }
   }
 
-  async show(start) {
+  // Shows page p, together with its neighbor in two-page view.
+  // last: start at its last panel. keep: go back to this step, after the screen was turned.
+  async show(p, { last = false, keep = null } = {}) {
     if (!this.archive) return;
-    start = Math.max(0, Math.min(start, this.count - 1));
+    p = Math.max(0, Math.min(p, this.count - 1));
     const token = (this.token = Symbol('view'));
-    this.page = start;
+    this.page = this.viewStart(p);
     this.hideEnd();
-    const idx = this.viewPages(start);
-    this.updateBar(idx);
+    this.updateBar(this.viewPages(this.page));
 
     // Big pages can take a moment: say so instead of looking stuck.
     const slow = setTimeout(() => { if (token === this.token) this.root.classList.add('waiting'); }, 350);
-    const datas = await Promise.all(idx.map((i) => this.pageImage(i)));
+    const { start, idx, datas } = await this.loadView(p);
     clearTimeout(slow);
     if (token !== this.token || !this.isOpen) return;
     this.root.classList.remove('waiting');
+    this.page = start;
+    this.updateBar(idx);
 
     this.clearDetail();
+    this.clearSteps();
     this.view = this.layout(idx, datas);
     for (const p of this.view) {
       p.el = document.createElement('div');
@@ -257,7 +300,7 @@ export class Reader {
       p.el.style.cssText = `left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px`;
       if (!p.img) {
         p.el.classList.add('bad');
-        p.el.textContent = `Page ${p.i + 1} can't be shown. It may be damaged in the file.`;
+        p.el.textContent = tr`Page ${p.i + 1} can't be shown. It may be damaged in the file.`;
         continue;
       }
       p.el.append(p.img);
@@ -267,6 +310,7 @@ export class Reader {
     }
     this.pagesEl.replaceChildren(...this.view.map((p) => p.el));
     this.resetZoom(false);
+    this.startSteps(token, { last, keep });
     this.trimCache(start);
     this.saveProgress(idx[idx.length - 1]);
     this.warmUp(start + idx.length, start, token);
@@ -278,22 +322,170 @@ export class Reader {
     for (let i = after; i < Math.min(after + ahead, this.count); i++) this.pageData(i);
     if (start > 0) this.pageData(start - 1);
     if (after >= this.count) return;
-    const idx = this.viewPages(after);
-    const datas = await Promise.all(idx.map((i) => this.pageImage(i)));
+    const { idx, datas } = await this.loadView(after);
     if (token !== this.token) return;
-    for (const p of this.layout(idx, datas)) this.fit(p, 1);
+    for (const p of this.layout(idx, datas)) {
+      this.fit(p, 1);
+      if (this.panels || this.bubbles) this.guideFor(p);
+    }
   }
 
-  next() {
+  // ---------- panel by panel, and bubble zoom ----------
+  setMode(name, on) {
+    this[name] = on;
+    prefs.set(name, on);
+    this.syncButtons();
+    if (on) {
+      this.say?.(name === 'panels'
+        ? tr('Panel by panel: tap the right edge for the next panel. Double-tap to see the whole page.')
+        : tr('Bubble zoom: tap a speech balloon to enlarge it, or tap the right edge to go through them.'));
+    }
+    if (this.archive) this.show(this.page);
+  }
+  guideFor(p) {
+    if (!p.img) return Promise.resolve({ panels: [{ x: 0, y: 0, w: 1, h: 1 }], bubbles: [] });
+    const key = `${p.i}:${this.rtl}`;
+    if (!this.guides.has(key)) this.guides.set(key, readPanels(p.img, this.rtl));
+    return this.guides.get(key);
+  }
+  clearSteps() {
+    this.steps = [];
+    this.at = -1;
+    this.free = false;
+    this.hideBubble();
+    this.shade(null);
+  }
+  async startSteps(token, { last, keep }) {
+    if (!this.panels && !this.bubbles) return;
+    this.steps = null;
+    const asked = performance.now();
+    const guides = await Promise.all(this.view.map((p) => this.guideFor(p)));
+    if (token !== this.token || !this.isOpen) return;
+    const stage = { w: this.stage.clientWidth, h: this.stage.clientHeight };
+    this.steps = makeSteps(this.view.map((p, n) => ({ ...p, guide: guides[n] })), stage, this);
+    if (this.free) return; // zoomed by hand in the meantime
+    let at = this.panels ? (last ? this.steps.length - 1 : 0) : -1;
+    if (keep) {
+      const what = (s) => (s.bubble || s.panel)?.source;
+      const same = this.steps.findIndex((s) => what(s) === what(keep) && !s.bubble === !keep.bubble);
+      if (same >= 0) at = same;
+    }
+    if (at >= 0) this.goStep(at, performance.now() - asked > 60);
+  }
+  // On a panel, and not zoomed by hand.
+  onPanel() { return this.panels && !this.free && !!this.steps?.[this.at]?.panel; }
+  bubbleOpen() { return !this.bubbleEl.hidden; }
+
+  // One step forward (1) or back (-1). Returns false when it's time to turn the page.
+  moveStep(by) {
+    if (!this.panels && !this.bubbles) return false;
+    if (!this.steps) return true; // still looking at the page: a moment
+    const to = this.at + by;
+    if (to >= this.steps.length || to < (this.panels ? 0 : -1)) return false;
+    this.goStep(to);
+    this.setChrome(false);
+    return true;
+  }
+  goStep(at, animate = true) {
+    const step = this.steps?.[at];
+    this.at = step ? at : -1;
+    this.hideBubble();
+    if (step?.panel) {
+      const { x, y, w, h } = step.panel;
+      const W = this.stage.clientWidth, H = this.stage.clientHeight;
+      this.free = false;
+      this.scale = Math.max(1, Math.min(MAX_ZOOM, (W * 0.985) / w, (H * 0.985) / h));
+      this.tx = W / 2 - (x + w / 2) * this.scale;
+      this.ty = H / 2 - (y + h / 2) * this.scale;
+      this.shade(step.panel, animate);
+      this.apply(animate);
+    }
+    if (step?.bubble) this.showBubble(step);
+  }
+  // Zooming or moving by hand leaves the panel, until the next step.
+  letGo() {
+    this.free = true;
+    this.hideBubble();
+    this.shade(null);
+  }
+  // Darkens everything around the panel. The four strips move and grow with the page.
+  shade(r, animate = false) {
+    this.shadeEl.classList.toggle('on', !!r);
+    if (!r) return;
+    const FAR = 6000;
+    this.shadeEl.classList.toggle('animate', animate);
+    const strips = [[-FAR, -FAR, FAR * 2, FAR + r.y], [-FAR, r.y + r.h, FAR * 2, FAR], [-FAR, r.y, FAR + r.x, r.h], [r.x + r.w, r.y, FAR, r.h]];
+    strips.forEach(([x, y, w, h], n) => { this.shadeEl.children[n].style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px`; });
+  }
+
+  // Opens a balloon that was tapped, without moving a page zoomed by hand.
+  openBubble(at) {
+    this.setChrome(false);
+    if (this.free && this.scale > 1.05) { this.at = at; this.hideBubble(); this.showBubble(this.steps[at]); } else this.goStep(at);
+  }
+  bubbleAt(x, y) {
+    const px = (x - this.tx) / this.scale, py = (y - this.ty) / this.scale;
+    const hits = (this.steps || []).map((s, at) => ({ at, b: s.bubble }))
+      .filter(({ b }) => b && px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h);
+    return hits.length ? hits.sort((p, q) => p.b.w * p.b.h - q.b.w * q.b.h)[0].at : -1;
+  }
+  // Draws the balloon again, larger, on top of the page and never off the screen.
+  showBubble({ p, bubble }) {
+    const W = this.stage.clientWidth, H = this.stage.clientHeight, s = this.scale;
+    const w = bubble.w * s, h = bubble.h * s;
+    const { x, y, w: bw, h: bh, letter, mask } = bubble.source;
+    const readable = (13 + W * 0.006) / (letter * p.h * s);
+    const k = Math.max(1, Math.min(Math.max(1.5, readable), 5, (W * 0.94) / w, (H * 0.84) / h));
+    const fw = snap(w * k), fh = snap(h * k);
+    const cx = (bubble.x + bubble.w / 2) * s + this.tx, cy = (bubble.y + bubble.h / 2) * s + this.ty;
+    const keepIn = (c, size, all) => Math.max(all * 0.02, Math.min(all * 0.98 - size, c - size / 2));
+    const left = snap(keepIn(cx, fw, W)), top = snap(keepIn(cy, fh, H));
+    const job = (this.bubbleJob = {});
+    const stale = () => this.bubbleJob !== job;
+    const rect = [x, y, bw, bh];
+    const dw = Math.max(1, Math.round(fw * dpr())), dh = Math.max(1, Math.round(fh * dpr()));
+    const put = (c) => {
+      if (!c) return;
+      if (stale()) { c.width = c.height = 0; return; }
+      cutOut(c, mask);
+      for (const old of this.bubbleEl.children) old.width = old.height = 0;
+      this.bubbleEl.replaceChildren(c);
+    };
+    this.bubbleEl.style.cssText = `left:${left}px;top:${top}px;width:${fw}px;height:${fh}px;--from:${1 / k};transform-origin:${cx - left}px ${cy - top}px`;
+    this.bubbleEl.hidden = false;
+    this.root.classList.add('bubble-open');
+    put(byBrowser({ img: p.img, rect, dw, dh }));
+    if (p.blob.type === 'image/gif') return;
+    (this.archive.region
+      ? this.archive.region(p.i, rect, dw, dh, stale).catch(() => null)
+      : drawSharp({ key: this.pageKey(p.i), blob: p.blob, img: p.img, rect, dw, dh, amount: this.sharpen, priority: 4, stale })).then(put);
+  }
+  hideBubble() {
+    this.bubbleJob = null;
+    this.bubbleEl.hidden = true;
+    this.root.classList.remove('bubble-open');
+    for (const c of this.bubbleEl.children) c.width = c.height = 0;
+    this.bubbleEl.replaceChildren();
+  }
+  // Closes the enlarged balloon and stays in the same place.
+  closeBubble() {
+    this.hideBubble();
+    if (!this.panels) this.at = -1;
+  }
+
+  next(whole = false) {
+    if (!whole && this.endEl.hidden && this.moveStep(1)) return;
     const n = this.page + this.viewPages(this.page).length;
     if (n < this.count) { this.show(n); this.setChrome(false); } else if (this.archive) this.showEnd();
   }
-  prev() {
+  prev(whole = false) {
     if (!this.endEl.hidden) { this.hideEnd(); return; }
-    if (this.page > 0) { this.show(this.viewStart(this.page - 1)); this.setChrome(false); }
+    if (!whole && this.moveStep(-1)) return;
+    if (this.page > 0) { this.show(this.page - 1, { last: true }); this.setChrome(false); }
   }
-  forward() { this.rtl ? this.prev() : this.next(); }
-  backward() { this.rtl ? this.next() : this.prev(); }
+  // whole: turn the page even if there are balloons left on it.
+  forward(whole) { this.rtl ? this.prev(whole) : this.next(whole); }
+  backward(whole) { this.rtl ? this.next(whole) : this.prev(whole); }
 
   updateBar(idx) {
     const label = idx.length > 1 ? `${idx[0] + 1}–${idx[1] + 1}` : `${idx[0] + 1}`;
@@ -305,6 +497,8 @@ export class Reader {
   syncButtons() {
     this.spreadBtn.setAttribute('aria-pressed', String(this.spread));
     this.dirBtn.setAttribute('aria-pressed', String(this.rtl));
+    this.panelsBtn.setAttribute('aria-pressed', String(!!this.panels));
+    this.bubblesBtn.setAttribute('aria-pressed', String(!!this.bubbles));
     this.fullBtn.hidden = !document.fullscreenEnabled;
     this.spreadBtn.hidden = !(window.innerWidth >= 700);
   }
@@ -312,7 +506,10 @@ export class Reader {
   saveProgress(lastShown) {
     clearTimeout(this.saveTimer);
     const done = lastShown >= this.count - 1;
-    this.unsaved = { id: this.comic.id, page: this.page, done };
+    if (done) this.ended = true;
+    // Flipping back a few pages after finishing isn't reading it again.
+    const over = done || (this.ended && this.page >= this.count * 0.9);
+    this.unsaved = { id: this.comic.id, page: over ? 0 : this.page, done };
     this.saveTimer = setTimeout(() => this.flushProgress(), 300);
   }
   flushProgress() {
@@ -320,7 +517,7 @@ export class Reader {
     const u = this.unsaved;
     if (!u) return;
     this.unsaved = null;
-    this.saving = db.update('comics', u.id, (c) => ({ ...c, lastPage: u.done ? 0 : u.page, done: c.done || u.done })).catch((e) => console.warn(e));
+    this.saving = db.update('comics', u.id, (c) => ({ ...c, lastPage: u.page, done: c.done || u.done })).catch((e) => console.warn(e));
   }
 
   // ---------- the end of a comic ----------
@@ -332,7 +529,7 @@ export class Reader {
     const make = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text || '' });
     const button = (cls, text, fn) => { const b = make('button', cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
     const card = make('div', 'end-card');
-    card.append(make('h2', '', next ? 'Next issue' : 'The end'));
+    card.append(make('h2', '', next ? tr('Next issue') : tr('The end')));
     if (next) {
       if (next.cover) {
         const img = new Image();
@@ -341,9 +538,9 @@ export class Reader {
         img.src = this.endUrl;
         card.append(img);
       }
-      card.append(make('p', '', next.name), button('btn primary', 'Read it now', () => this.onNext(next)));
-    } else card.append(make('p', '', `You finished ${comic.name}.`));
-    card.append(button('btn', 'Read this one again', () => this.show(0)), button('btn', 'Back to the box', () => this.onClose()));
+      card.append(make('p', '', next.name), button('btn primary', tr('Read it now'), () => this.onNext(next)));
+    } else card.append(make('p', '', tr`You finished ${comic.name}.`));
+    card.append(button('btn', tr('Read this one again'), () => this.show(0)), button('btn', tr('Back to the box'), () => this.onClose()));
     this.endEl.replaceChildren(card);
     this.endEl.hidden = false;
     this.setChrome(true);
@@ -385,10 +582,10 @@ export class Reader {
       const b = document.createElement('button');
       b.type = 'button';
       b.dataset.page = i;
-      b.setAttribute('aria-label', `Go to page ${i + 1}`);
+      b.setAttribute('aria-label', tr`Go to page ${i + 1}`);
       if (onScreen.includes(i)) b.setAttribute('aria-current', 'page');
       b.innerHTML = `<span class="thumb"></span><span>${i + 1}</span>`;
-      b.addEventListener('click', () => { this.closeGrid(); this.show(this.viewStart(i)); this.setChrome(false); });
+      b.addEventListener('click', () => { this.closeGrid(); this.show(i); this.setChrome(false); });
       return b;
     });
     this.gridEl.replaceChildren(...items);
@@ -436,9 +633,11 @@ export class Reader {
   }
   apply(animate = false) {
     this.tx = snap(this.tx); this.ty = snap(this.ty);
+    this.stage.classList.toggle('on-panel', this.onPanel());
     this.pagesEl.classList.toggle('animate', animate);
     this.pagesEl.classList.toggle('zoomed', this.scale > 1.01);
     this.pagesEl.style.transform = `translate3d(${this.tx}px, ${this.ty}px, 0) scale(${this.scale})`;
+    this.shadeEl.style.transform = this.pagesEl.style.transform;
     // The crisp picture of the zoomed-in part moves along until a new one is ready.
     const d = this.drawnAt;
     if (d) {
@@ -447,7 +646,7 @@ export class Reader {
       this.detailEl.style.transform = `translate3d(${this.tx - k * d.tx}px, ${this.ty - k * d.ty}px, 0) scale(${k})`;
     }
     clearTimeout(this.settleTimer);
-    this.settleTimer = setTimeout(() => this.drawDetail(), animate ? 240 : 110);
+    this.settleTimer = setTimeout(() => this.drawDetail(), animate ? (this.onPanel() ? 400 : 240) : 110);
   }
 
   // Zooming only stretches the page, which looks soft. Once the fingers stop, the part on
@@ -506,6 +705,7 @@ export class Reader {
     this.apply(animate);
   }
   zoomAt(px, py, newScale, animate = false) {
+    this.letGo();
     newScale = Math.min(MAX_ZOOM, Math.max(1, newScale));
     const cx = (px - this.tx) / this.scale, cy = (py - this.ty) / this.scale;
     this.scale = newScale;
@@ -531,6 +731,7 @@ export class Reader {
     }
   }
   startPinch() {
+    this.letGo();
     const [a, b] = [...this.pointers.values()];
     this.g.multi = true;
     this.g.pinch = {
@@ -562,13 +763,15 @@ export class Reader {
     if (!g.moved && Math.hypot(dx, dy) > 8) g.moved = true;
     if (!g.moved || g.multi) return;
 
-    if (this.scale > 1.01) {
+    if (this.scale > 1.01 && !this.onPanel()) {
+      if (this.bubbleOpen()) this.closeBubble();
       this.tx = g.stx + dx; this.ty = g.sty + dy;
       this.clamp();
       this.apply();
     } else if (Math.abs(dx) > Math.abs(dy)) {
       // drag the page a little so a swipe feels connected to the finger
-      this.tx = dx * 0.6;
+      if (this.bubbleOpen()) this.closeBubble();
+      this.tx = g.stx + dx * (this.onPanel() ? 0.35 : 0.6);
       this.apply();
     }
   }
@@ -595,23 +798,39 @@ export class Reader {
     const dx = last.x - g.sx, dy = last.y - g.sy;
     if (!g.moved && performance.now() - g.t < 350) { this.tap(last.x, last.y); return; }
 
-    if (this.scale <= 1.01) {
+    if (this.scale <= 1.01 || this.onPanel()) {
+      const back = () => (this.onPanel() ? this.goStep(this.at) : this.resetZoom(true));
       const W = this.stage.clientWidth;
       if (Math.abs(dx) > Math.min(70, W * 0.12) && Math.abs(dx) > Math.abs(dy) * 1.2) {
         // swipe left = next page (in manga mode it's the other way round)
-        this.resetZoom(true);
-        if (dx < 0) this.forward(); else this.backward();
+        back();
+        // With bubble zoom alone, a swipe turns the page and a tap goes through the balloons.
+        if (dx < 0) this.forward(!this.panels); else this.backward(!this.panels);
       } else {
-        this.resetZoom(true);
+        back();
       }
     }
   }
   tap(x, y) {
     const now = performance.now();
+    if (this.panels || this.bubbles) {
+      const W = this.stage.clientWidth;
+      const open = this.bubbleOpen();
+      const edge = this.tapTurn === false ? 0 : x < W * 0.28 ? -1 : x > W * 0.72 ? 1 : 0;
+      const hit = this.bubbles ? this.bubbleAt(x, y) : -1;
+      // These act at once: waiting for a second tap would make every panel feel slow.
+      const act = open && edge ? () => (edge > 0 ? this.forward() : this.backward())
+        : hit >= 0 && !(open && hit === this.at) ? () => this.openBubble(hit)
+          : open ? () => this.closeBubble()
+            : this.panels && edge ? () => (edge > 0 ? this.forward() : this.backward()) : null;
+      if (act) { clearTimeout(this.tapTimer); this.lastTap = null; act(); return; }
+    }
     if (this.lastTap && now - this.lastTap.t < 300 && Math.hypot(x - this.lastTap.x, y - this.lastTap.y) < 40) {
       clearTimeout(this.tapTimer);
       this.lastTap = null;
-      if (this.scale > 1.05) this.resetZoom(true);
+      if (this.onPanel()) { this.letGo(); this.resetZoom(true); }
+      else if (this.panels && this.steps?.length) this.goStep(Math.max(0, this.at));
+      else if (this.scale > 1.05) this.resetZoom(true);
       else this.zoomAt(x, y, DOUBLE_TAP_ZOOM, true);
       return;
     }
@@ -633,6 +852,7 @@ export class Reader {
       // trackpad pinch arrives as ctrl+wheel; a plain wheel zooms when not zoomed in yet
       this.zoomAt(p.x, p.y, this.scale * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)));
     } else {
+      this.letGo();
       this.tx -= e.deltaX; this.ty -= e.deltaY;
       this.clamp(); this.apply();
     }
@@ -654,13 +874,30 @@ export class Reader {
       case '+': case '=': this.zoomAt(W, H, this.scale * 1.4, true); break;
       case '-': this.zoomAt(W, H, this.scale / 1.4, true); break;
       case 'Home': this.show(0); break;
-      case 'End': this.show(this.viewStart(this.count - 1)); break;
+      case 'End': this.show(this.count - 1); break;
       case 'f': case 'F': if (!this.fullBtn.hidden) this.toggleFull(); break;
       case 'g': case 'G': this.openGrid(); break;
-      case '0': this.resetZoom(true); break;
-      case 'Escape': this.onClose(); break;
+      case '0': this.letGo(); this.resetZoom(true); break;
+      case 'v': case 'V': this.setMode('panels', !this.panels); break;
+      case 'b': case 'B': this.setMode('bubbles', !this.bubbles); break;
+      case 'Escape': if (this.bubbleOpen()) this.closeBubble(); else this.onClose(); break;
       default: return;
     }
     e.preventDefault();
   }
+}
+
+// Keeps only the balloon's own shape out of the rectangle around it.
+function cutOut(c, { w, h, data }) {
+  const m = document.createElement('canvas');
+  m.width = w; m.height = h;
+  const mx = m.getContext('2d'), cx = c.getContext('2d');
+  if (!mx || !cx) return;
+  const px = mx.createImageData(w, h);
+  for (let i = 0; i < data.length; i++) px.data[i * 4 + 3] = data[i] ? 255 : 0;
+  mx.putImageData(px, 0, 0);
+  cx.globalCompositeOperation = 'destination-in';
+  cx.imageSmoothingQuality = 'high';
+  cx.drawImage(m, 0, 0, c.width, c.height);
+  m.width = m.height = 0;
 }

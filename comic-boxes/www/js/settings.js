@@ -1,20 +1,22 @@
 // User settings, saved on this device (localStorage). Every read has a safe default,
 // so the app works the same in private browsing where storage may be unavailable.
+import { tr } from './i18n.js';
 
 export const SECTIONS = {
   home: [
-    { id: 'boxes', label: 'Boxes', canHide: false },
-    { id: 'reading', label: 'Keep reading', canHide: true },
-    { id: 'loose', label: 'Not in a box', canHide: true },
+    { id: 'reading', label: tr('Keep reading'), canHide: true },
+    { id: 'boxes', label: tr('Boxes'), canHide: false },
+    { id: 'loose', label: tr('Not in a box'), canHide: true },
   ],
   box: [
-    { id: 'boxes', label: 'Boxes inside it' },
-    { id: 'issues', label: 'Issues' },
+    { id: 'boxes', label: tr('Boxes inside it') },
+    { id: 'issues', label: tr('Issues') },
   ],
 };
 
 const DEFAULTS = {
-  homeOrder: ['boxes', 'reading', 'loose'],
+  homeOrder: ['reading', 'boxes', 'loose'],
+  layout: 2,             // goes up when the usual home order changes
   homeHidden: [],
   boxOrder: ['boxes', 'issues'],
   issueSort: 'name',     // name | added | opened
@@ -34,7 +36,9 @@ function load() {
   if (cache) return cache;
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch { saved = {}; }
-  cache = { ...DEFAULTS, ...saved };
+  // Keep reading used to come after the boxes. Move it up once, unless the order was changed by hand.
+  if (!saved.layout && String(saved.homeOrder) === 'boxes,reading,loose') delete saved.homeOrder;
+  cache = { ...DEFAULTS, ...saved, layout: DEFAULTS.layout };
   // Keep order lists valid if sections are added or removed in a later version.
   cache.homeOrder = fixOrder(cache.homeOrder, SECTIONS.home);
   cache.boxOrder = fixOrder(cache.boxOrder, SECTIONS.box);

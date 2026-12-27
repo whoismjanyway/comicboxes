@@ -1,0 +1,31 @@
+name: Tests
+
+on:
+  pull_request:
+  workflow_call: # pages.yml runs this before publishing
+
+permissions:
+  contents: read
+
+concurrency: # a newer push replaces the tests of an older one
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tests
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm test
+      - name: Show what was on screen when a test failed
+        if: failure()
+        run: cat test-results/*/error-context.md

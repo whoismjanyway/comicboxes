@@ -11,6 +11,7 @@
 //     and a transfer stops if the phone switches to mobile data part way through.
 //   - After connecting, the route actually picked is checked once more.
 // Everything sent is encrypted by WebRTC (DTLS). Nothing is stored anywhere but the two devices.
+import { tr } from './i18n.js';
 import * as db from './db.js';
 import { ROOT } from './db.js';
 
@@ -26,10 +27,10 @@ const MOBILE_TYPES = new Set(['cellular', 'wimax']);
 export function networkProblem() {
   const c = navigator.connection;
   if (c && MOBILE_TYPES.has(c.type)) {
-    return 'This device is on mobile data. Comics are only sent over Wi-Fi. Connect both devices to the same Wi-Fi and try again.';
+    return tr('This device is on mobile data. Comics are only sent over Wi-Fi. Connect both devices to the same Wi-Fi and try again.');
   }
   if ((c && c.type === 'none') || navigator.onLine === false) {
-    return 'This device isn\'t on a Wi-Fi network. Connect both devices to the same Wi-Fi and try again.';
+    return tr('This device isn\'t on a Wi-Fi network. Connect both devices to the same Wi-Fi and try again.');
   }
   return null;
 }
@@ -71,7 +72,7 @@ function compact(desc) {
   const get = (prefix) => lines.find((l) => l.startsWith(prefix))?.slice(prefix.length).trim();
   const fp = get('a=fingerprint:') || '';
   const [algo, value = ''] = fp.split(' ');
-  if (algo.toLowerCase() !== 'sha-256') throw new Error('This browser can\'t make a secure link.');
+  if (algo.toLowerCase() !== 'sha-256') throw new Error(tr('This browser can\'t make a secure link.'));
   const fingerprint = toB64(value.split(':').map((h) => parseInt(h, 16)));
   const seen = new Set();
   const cands = [];
@@ -92,22 +93,22 @@ function compact(desc) {
 
 export function readCode(text, want) {
   const parts = String(text || '').trim().split('|');
-  if (parts.length !== 7 || parts[0] !== VERSION) throw new Error('That isn\'t a Comic Boxes code.');
+  if (parts.length !== 7 || parts[0] !== VERSION) throw new Error(tr('That isn\'t a Comic Boxes code.'));
   const [, kind, mid, ufrag, pwd, fingerprint, list] = parts;
   if (!['o', 'a', 'p'].includes(kind) || (want === 'offer') !== (kind === 'o')) {
     throw new Error(want === 'offer'
-      ? 'That code is a reply. Scan the code on the device that tapped Receive.'
-      : 'That code is from a device that is also receiving. Scan the code on the sending device.');
+      ? tr('That code is a reply. Scan the code on the device that tapped Receive.')
+      : tr('That code is from a device that is also receiving. Scan the code on the sending device.'));
   }
   if (!/^[A-Za-z0-9+/]{4,256}$/.test(ufrag) || !/^[A-Za-z0-9+/]{22,256}$/.test(pwd) || !/^[A-Za-z0-9_-]{43}$/.test(fingerprint) || !/^[\w-]{1,32}$/.test(mid)) {
-    throw new Error('That code is damaged. Try scanning it again.');
+    throw new Error(tr('That code is damaged. Try scanning it again.'));
   }
   const cands = list.split(',').filter(Boolean).map((c) => {
     const i = c.lastIndexOf('/');
     return { address: c.slice(0, i), port: Number(c.slice(i + 1)) };
   }).filter((c) => isLocalAddress(c.address) && /^[\w.:-]+$/.test(c.address) && c.port > 0 && c.port < 65536);
   if (!cands.length) {
-    throw new Error('The other device isn\'t on a Wi-Fi network. Connect both devices to the same Wi-Fi.');
+    throw new Error(tr('The other device isn\'t on a Wi-Fi network. Connect both devices to the same Wi-Fi.'));
   }
   const sdp = [
     'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
@@ -133,14 +134,14 @@ function gathered(pc, ms = 4000) {
   });
 }
 
-const NO_WIFI = 'No Wi-Fi network found on this device. Connect to Wi-Fi and try again.';
+const NO_WIFI = tr('No Wi-Fi network found on this device. Connect to Wi-Fi and try again.');
 
 // A link between this device and one other. The receiving device makes the first code
 // (makeOffer), the sending device answers it (makeAnswer), then the receiver reads the
 // answer (link.finish) and both wait for link.open().
 class Link {
   constructor() {
-    if (!('RTCPeerConnection' in window)) throw new Error('This browser can\'t connect to other devices.');
+    if (!('RTCPeerConnection' in window)) throw new Error(tr('This browser can\'t connect to other devices.'));
     this.pc = new RTCPeerConnection(RTC_CONFIG);
     this.dc = null;
     this.code = '';
@@ -192,7 +193,7 @@ class Link {
         ch.addEventListener('error', () => reject(new Error('failed')), { once: true });
       }))]), ms, 'timeout');
     } catch {
-      const err = new Error('Couldn\'t connect. The two devices found each other, but couldn\'t reach each other over the Wi-Fi.');
+      const err = new Error(tr('Couldn\'t connect. The two devices found each other, but couldn\'t reach each other over the Wi-Fi.'));
       err.diag = await this.diagnose();
       throw err;
     }
@@ -230,7 +231,7 @@ class Link {
         const addr = c && (c.address || c.ip);
         if (addr && !isLocalAddress(addr)) {
           this.close();
-          throw new Error('The devices could only reach each other through the internet, so nothing was sent. Connect both to the same Wi-Fi.');
+          throw new Error(tr('The devices could only reach each other through the internet, so nothing was sent. Connect both to the same Wi-Fi.'));
         }
       }
     } catch (e) {
@@ -324,7 +325,7 @@ class Wire {
       let msg = data;
       if (typeof msg === 'string') {
         try { msg = JSON.parse(msg); } catch { return; }
-        if (msg.t === 'error') this.reason = String(msg.message || '').slice(0, 200);
+        if (msg.t === 'error') this.reason = tr(String(msg.message || '').slice(0, 200));
       }
       if (this.waiting) { const w = this.waiting; this.waiting = null; w.resolve(msg); } else this.inbox.push(msg);
     };
@@ -344,7 +345,7 @@ class Wire {
     });
   }
 
-  lost() { return new Error(this.reason || 'The connection to the other device was lost.'); }
+  lost() { return new Error(this.reason || tr('The connection to the other device was lost.')); }
 
   get chunk() {
     const max = this.pc.sctp?.maxMessageSize;
@@ -373,13 +374,13 @@ class Wire {
     if (this.inbox.length) return Promise.resolve(this.inbox.shift());
     if (this.closed) return Promise.reject(this.lost());
     const p = new Promise((resolve, reject) => { this.waiting = { resolve, reject }; });
-    return ms ? withTimeout(p, ms, 'The other device stopped answering.') : p;
+    return ms ? withTimeout(p, ms, tr('The other device stopped answering.')) : p;
   }
 
   async expect(type, ms) {
     const msg = await this.next(ms);
     if (!msg || msg instanceof ArrayBuffer || msg.t === 'error') throw this.lost();
-    if (msg.t !== type) throw new Error('The other device sent something unexpected. Make sure both have the newest Comic Boxes.');
+    if (msg.t !== type) throw new Error(tr('The other device sent something unexpected. Make sure both have the newest Comic Boxes.'));
     return msg;
   }
 
@@ -402,7 +403,7 @@ export function deviceName() {
 
 // ---------- what gets sent ----------
 // Fields of a comic record that travel with it. Reading progress comes along.
-const META_FIELDS = ['name', 'author', 'pages', 'format', 'source', 'origName', 'origSize', 'lastPage', 'done', 'opened', 'color', 'colors', 'ratio', 'pos', 'chPos'];
+const META_FIELDS = ['name', 'author', 'pages', 'format', 'source', 'origName', 'origSize', 'lastPage', 'done', 'opened', 'color', 'colors', 'ratio', 'pos', 'chPos', 'marks'];
 const pickMeta = (c) => Object.fromEntries(META_FIELDS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]]));
 
 // item = { box } or { comic }. Returns what will be sent, without reading any comic files yet.
@@ -527,7 +528,7 @@ export async function receive(dc, pc, { confirm, onProgress, onSaved }) {
   for (let i = 0; i < items.length; i++) {
     const c = items[i];
     const head = await wire.expect('item', 60000);
-    if (head.key !== c.key) throw new Error('The transfer got out of step. Try sending again.');
+    if (head.key !== c.key) throw new Error(tr('The transfer got out of step. Try sending again.'));
     const take = async (size) => {
       const parts = [];
       let have = 0;
@@ -539,7 +540,7 @@ export async function receive(dc, pc, { confirm, onProgress, onSaved }) {
         got += chunk.byteLength;
         onProgress?.(got, total, str(c.meta?.name), i, items.length);
       }
-      if (have !== size) throw new Error('A file arrived damaged. Try sending again.');
+      if (have !== size) throw new Error(tr('A file arrived damaged. Try sending again.'));
       return parts;
     };
     const coverParts = num(c.coverSize) ? await take(num(c.coverSize)) : null;
@@ -551,7 +552,7 @@ export async function receive(dc, pc, { confirm, onProgress, onSaved }) {
       comic = await saveComic({ ...c, added: 0 }, cover, file); // received now = newly added here
     } catch {
       try { wire.send({ t: 'error', message: 'The other device ran out of space.' }); } catch { /* closed */ }
-      throw new Error('This device ran out of space. The comics received before this are kept.');
+      throw new Error(tr('This device ran out of space. The comics received before this are kept.'));
     }
     added++;
     onSaved?.(comic);
@@ -571,7 +572,7 @@ export async function planMerge(manifest) {
   for (const b of manifest.boxes || []) {
     const parentId = b.parent == null ? ROOT : target.get(b.parent);
     if (parentId == null) continue;
-    const name = str(b.name, 200) || 'Box';
+    const name = str(b.name, 200) || tr('Box');
     let found = allBoxes.find((x) => x.parentId === parentId && x.name === name);
     if (!found) {
       found = { id: db.uid(), name, parentId, created: Date.now() };
@@ -601,7 +602,7 @@ export async function saveComic(c, cover, file) {
   const meta = c.meta || {};
   const comic = {
     ...pickMeta(meta),
-    name: str(meta.name, 300) || 'Comic',
+    name: str(meta.name, 300) || tr('Comic'),
     pages: num(meta.pages),
     lastPage: num(meta.lastPage),
     pos: Math.min(1, num(meta.pos)),

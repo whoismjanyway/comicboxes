@@ -15,7 +15,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   deploy:
+    needs: test # a failed test stops the app from being published
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

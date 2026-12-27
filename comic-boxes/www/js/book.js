@@ -16,6 +16,7 @@
 //     coverPath, close()
 //   }
 
+import { tr } from './i18n.js';
 import { LazyZip } from './zip.js';
 
 export const BOOK_FORMATS = ['epub', 'mobi', 'fb2', 'txt'];
@@ -25,7 +26,7 @@ export class BookError extends Error {}
 const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
 const WHOLE_FILE_LIMIT = IS_MOBILE ? 250e6 : 1500e6;
 function checkSize(blob, what) {
-  if (blob.size > WHOLE_FILE_LIMIT) throw new BookError(`This ${what} (${Math.round(blob.size / 1e6)} MB) is too big to open on this device.`);
+  if (blob.size > WHOLE_FILE_LIMIT) throw new BookError(tr`This ${what} (${Math.round(blob.size / 1e6)} MB) is too big to open on this device.`);
 }
 
 const MIME = {
@@ -125,15 +126,15 @@ async function openEpub(blob) {
   const container = parseXml((await zip.text('META-INF/container.xml')) || '');
   if (container) opfPath = byLocal(container, 'rootfile')[0]?.getAttribute('full-path');
   if (!opfPath || !zip.has(opfPath)) opfPath = zip.names.find((n) => /\.opf$/i.test(n));
-  if (!opfPath) throw new BookError('This EPUB is damaged: its list of contents is missing.');
+  if (!opfPath) throw new BookError(tr('This EPUB is damaged: its list of contents is missing.'));
   const opf = parseXml(await zip.text(opfPath));
-  if (!opf) throw new BookError('This EPUB is damaged: its list of contents can\'t be read.');
+  if (!opf) throw new BookError(tr('This EPUB is damaged: its list of contents can\'t be read.'));
   // Copy-protected (DRM) books have their pages scrambled. Only fonts may be scrambled in a normal book.
   const encryption = parseXml((await zip.text('META-INF/encryption.xml')) || '');
   if (zip.has('META-INF/rights.xml') || (encryption && byLocal(encryption, 'EncryptionMethod').some((m) => {
     const alg = m.getAttribute('Algorithm') || '';
     return !/idpf\.org\/2008\/embedding|ns\.adobe\.com\/pdf\/enc#RC/.test(alg);
-  }))) throw new BookError('This EPUB is copy-protected (DRM), so it can\'t be opened here.');
+  }))) throw new BookError(tr('This EPUB is copy-protected (DRM), so it can\'t be opened here.'));
 
   const meta = (name) => byLocal(opf, name)[0]?.textContent.replace(/\s+/g, ' ').trim() || '';
   const items = new Map();
@@ -307,7 +308,7 @@ async function openMobi(blob) {
   const buf = new Uint8Array(await blob.arrayBuffer());
   const dv = new DataView(buf.buffer);
   const ascii = (a, b) => new TextDecoder('latin1').decode(buf.subarray(a, b));
-  if (buf.length < 86 || !/^(BOOKMOBI|TEXtREAd)$/.test(ascii(60, 68))) throw new BookError('This file isn\'t a Kindle book it can read.');
+  if (buf.length < 86 || !/^(BOOKMOBI|TEXtREAd)$/.test(ascii(60, 68))) throw new BookError(tr('This file isn\'t a Kindle book it can read.'));
   const count = dv.getUint16(76);
   const offs = [];
   for (let i = 0; i < count; i++) offs.push(dv.getUint32(78 + i * 8));
@@ -319,8 +320,8 @@ async function openMobi(blob) {
   const textLength = d0.getUint32(4);
   const textRecords = d0.getUint16(8);
   const encryption = d0.getUint16(12);
-  if (encryption) throw new BookError('This Kindle book is copy-protected (DRM), so it can\'t be opened here.');
-  if (compression === 17480) throw new BookError('This Kindle book uses a kind of compression that isn\'t supported. Convert it to EPUB (for example with Calibre).');
+  if (encryption) throw new BookError(tr('This Kindle book is copy-protected (DRM), so it can\'t be opened here.'));
+  if (compression === 17480) throw new BookError(tr('This Kindle book uses a kind of compression that isn\'t supported. Convert it to EPUB (for example with Calibre).'));
 
   let title = ascii(0, 32).replace(/\0.*$/s, '').replace(/_/g, ' ');
   let author = '';
@@ -357,7 +358,7 @@ async function openMobi(blob) {
         }
       }
     }
-    if (version >= 8) throw new BookError('AZW3 (KF8) Kindle books aren\'t supported yet. Convert it to EPUB (for example with Calibre), then add the EPUB.');
+    if (version >= 8) throw new BookError(tr('AZW3 (KF8) Kindle books aren\'t supported yet. Convert it to EPUB (for example with Calibre), then add the EPUB.'));
   }
 
   // Put the text together.
@@ -526,7 +527,7 @@ async function openFb2(blob) {
 
   const bodies = byLocal(doc, 'body');
   const main = bodies.find((b) => !b.getAttribute('name')) || bodies[0];
-  if (!main) throw new BookError('This FB2 book has no text inside.');
+  if (!main) throw new BookError(tr('This FB2 book has no text inside.'));
   // Each top-level section is a chapter. Whatever comes before the first one (the book's title,
   // an epigraph) goes at the start of the first chapter.
   let front = '';
@@ -548,7 +549,7 @@ async function openFb2(blob) {
   if (front) chunks.push(front);
   for (const b of bodies) {
     if (b === main) continue;
-    const label = first(b, 'title') ? '' : `<h1>${b.getAttribute('name') === 'notes' ? 'Notes' : 'More'}</h1>`;
+    const label = first(b, 'title') ? '' : `<h1>${b.getAttribute('name') === 'notes' ? tr('Notes') : tr('More')}</h1>`;
     chunks.push(label + convert(b, 0));
   }
 
@@ -576,7 +577,7 @@ async function openFb2(blob) {
 const HEADING_RE = /^\s{0,10}((chapter|chap\.|cap[ií]tulo|chapitre|kapitel|capitolo|part|parte|partie|teil|book|libro|livre|prologue|pr[oó]logo|epilogue|ep[ií]logo|introduction|introducci[oó]n|preface|prefacio|afterword)\b.{0,70}|(\d{1,3}|[IVXLC]{1,7})\.?)\s*$/i;
 
 async function openTxt(blob, name) {
-  checkSize(blob, 'text file');
+  checkSize(blob, tr('text file'));
   const text = decodeText(new Uint8Array(await blob.arrayBuffer())).replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
   const lines = text.split('\n');
   // Split into chapters at lines that look like headings, with a blank line before them.
@@ -615,7 +616,7 @@ async function openTxt(blob, name) {
     }
     if (cur) chunks.push(cur);
   }
-  if (!chunks.length) throw new BookError(`${name || 'This text file'} is empty.`);
+  if (!chunks.length) throw new BookError(tr`${name || tr('This text file')} is empty.`);
   return htmlBook({ format: 'txt', title: '', author: '', lang: '', chunks, image: () => null, cover: null });
 }
 
@@ -625,7 +626,7 @@ export async function openTextBook(blob, format, name = '') {
   if (format === 'mobi') return openMobi(blob);
   if (format === 'fb2') return openFb2(blob);
   if (format === 'txt') return openTxt(blob, name);
-  throw new BookError('Unknown book format.');
+  throw new BookError(tr('Unknown book format.'));
 }
 
 export function bookFormatFor(ext) {
@@ -711,6 +712,8 @@ export async function plainCover(title, author) {
 }
 
 // ---------- getting a chapter ready to show ----------
+const NOT_SHOWN = 'script, noscript, iframe, object, embed, form, base, meta, title';
+
 // Parses the chapter, removes scripts, inlines its stylesheets and points pictures, fonts and
 // links at the files inside the book. The reader then copies the result into its page.
 export async function loadChapter(book, i) {
@@ -724,7 +727,7 @@ export async function loadChapter(book, i) {
   }
   if (!doc) doc = new DOMParser().parseFromString(text, 'text/html');
 
-  doc.querySelectorAll('script, noscript, iframe, object, embed, form, base, meta, title').forEach((e) => e.remove());
+  doc.querySelectorAll(NOT_SHOWN).forEach((e) => e.remove());
   for (const el of doc.querySelectorAll('*')) {
     for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
   }
@@ -779,6 +782,21 @@ export async function loadChapter(book, i) {
   const htmlEl = doc.documentElement;
   const lang = htmlEl.getAttribute('lang') || htmlEl.getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang') || htmlEl.getAttribute('xml:lang') || book.lang || '';
   return { doc, styles, base, lang, dir: htmlEl.getAttribute('dir') || doc.body?.getAttribute('dir') || '' };
+}
+
+// Only a chapter's text, for searching. It has the same text, in the same order, as what
+// loadChapter returns, but skips pictures and styles.
+export async function chapterBody(book, i) {
+  const { text, type } = await book.load(i);
+  let doc = null;
+  if (type === 'xhtml') {
+    doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+    if (doc.getElementsByTagName('parsererror').length || !doc.body) doc = null;
+  }
+  if (!doc) doc = new DOMParser().parseFromString(text, 'text/html');
+  doc.querySelectorAll(NOT_SHOWN).forEach((e) => e.remove());
+  doc.querySelectorAll('link, style').forEach((e) => e.remove());
+  return doc.body || doc.documentElement;
 }
 
 async function rewriteCss(book, css, base, depth = 0) {

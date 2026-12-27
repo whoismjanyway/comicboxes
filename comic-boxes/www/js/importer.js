@@ -10,10 +10,11 @@
 // Boxes that already exist with the same name are reused, and comics that are already in the
 // box (same file name and size) are skipped, so importing the same folder twice is safe.
 
+import { tr } from './i18n.js';
 import * as db from './db.js';
 import { COMIC_RE, TEXT_RE, IMAGE_RE, isJunk, importComic, fromImages, expandFolderZip, prettyName, ImportError, COVER_W } from './comic.js';
 
-const folderName = (s) => s.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim() || 'Untitled';
+const folderName = (s) => s.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim() || tr('Untitled');
 
 // Entry = { path: 'Folder/Sub/file.cbz', name: 'file.cbz', size, load: () => Promise<File> }
 export function entriesFromFiles(fileList) {
@@ -165,8 +166,8 @@ export async function run({ jobs }, baseBoxId, onProgress = () => {}) {
       console.warn(e);
       const quota = e && (e.name === 'QuotaExceededError' || /quota|storage is full/i.test(e.message || ''));
       result.errors.push(quota
-        ? 'The device is out of storage space.'
-        : (e instanceof ImportError ? e.message : `${job.name} couldn't be read. The file may be damaged.`));
+        ? tr('The device is out of storage space.')
+        : (e instanceof ImportError ? e.message : tr`${job.name} couldn't be read. The file may be damaged.`));
       if (quota) break;
     }
   }

@@ -4,6 +4,7 @@
 // close the page with big comics ("A problem repeatedly occurred"). This reader only loads the
 // small table of contents at the end of the file, then reads one page at a time with Blob.slice().
 // Pages stored without compression (most CBZ files) are never copied at all.
+import { tr } from './i18n.js';
 
 const SIG_EOCD = 0x06054b50;
 const SIG_EOCD64 = 0x06064b50;
@@ -137,7 +138,7 @@ export async function writeZip(files, mimeType = 'application/zip') {
     const name = enc.encode(f.name);
     const size = f.blob.size;
     const crc = crc32(new Uint8Array(await f.blob.arrayBuffer()));
-    if (offset + size > 0xfffffff0) throw new Error('This comic is too big to convert (over 4 GB).');
+    if (offset + size > 0xfffffff0) throw new Error(tr('This comic is too big to convert (over 4 GB).'));
 
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, SIG_LOC, true);
