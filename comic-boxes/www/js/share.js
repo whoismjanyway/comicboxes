@@ -259,7 +259,7 @@ export async function sendFlow(ui, item) {
     });
     s.stopRelay = r.stop;
     usedCode = true;
-  } catch { /* offline: QR codes only */ }
+  } catch { /* no broker reached: QR codes only */ }
   if (s.done) { s.stopRelay?.(); return; }
   const cleanupBase = s.cleanup;
   s.cleanup = () => { s.stopRelay?.(); cleanupBase(); };
@@ -276,19 +276,21 @@ export async function sendFlow(ui, item) {
     ui.el('p', { class: 'xfer-text' }, tr('Point this camera at the code on the other device.')),
     scan.node,
     ui.el('button', { class: 'btn wide', type: 'button', onclick: () => flip(false) }, tr('Show my code again')));
+  const again = () => { s.cleanup(); sendFlow(ui, item); };
   const mine = ui.el('div', {},
     usedCode
       ? ui.el('div', {},
         ui.el('p', { class: 'xfer-text' }, tr('On the other device, tap '), ui.el('b', {}, '+'), tr(' and choose '), ui.el('b', {}, tr('Receive comics')), tr('. Type this code:')),
         ui.el('p', { class: 'xfer-bigcode', 'aria-label': tr`Code ${code.split('').join(' ')}` }, relay.showCode(code)),
         ui.el('p', { class: 'xfer-small center' }, tr('or scan this QR code:')))
-      : ui.el('p', { class: 'xfer-text' }, tr('This Wi-Fi has no internet, so use QR codes. On the other device, tap '), ui.el('b', {}, '+'), tr(', choose '), ui.el('b', {}, tr('Receive comics')), tr(' and scan this code.')),
+      : ui.el('p', { class: 'xfer-text' }, tr('Couldn\'t get a short code: there\'s no internet here, or the pairing service isn\'t answering. Try again, or use QR codes: on the other device, tap '), ui.el('b', {}, '+'), tr(', choose '), ui.el('b', {}, tr('Receive comics')), tr(' and scan this code.')),
+    !usedCode && ui.el('button', { class: 'btn wide', type: 'button', onclick: again }, tr('Try again')),
     await codeView(ui, qrText(s.link.code, usedCode ? code : null)),
     usedCode
       ? status(ui, tr('Waiting for the other device…'))
       : ui.el('button', { class: 'btn primary wide', type: 'button', onclick: () => flip(true) }, tr('It shows a code. Scan its code')),
     usedCode && ui.el('details', { class: 'xfer-alt' }, ui.el('summary', {}, tr('The other device shows a QR code instead?')),
-      ui.el('p', { class: 'xfer-small' }, tr('That happens when it has no internet. Scan its code to finish connecting.')),
+      ui.el('p', { class: 'xfer-small' }, tr('That happens when it couldn\'t finish with the short code. Scan its code to finish connecting.')),
       ui.el('button', { class: 'btn wide', type: 'button', onclick: () => flip(true) }, tr('Scan its code'))));
   const steps = ui.el('div', {}, stepper(ui, 1));
   const flip = (toScan) => {
@@ -358,10 +360,10 @@ export async function receiveFlow(ui, { isBusy }) {
         s.show(title, stepper(ui, 2), status(ui, tr('Connecting…')), ui.el('div', { class: 'row' }, cancelBtn(ui, s)));
         run();
         return;
-      } catch { /* no internet: show a QR code for the sender to scan instead */ }
+      } catch { /* not delivered: show a QR code for the sender to scan instead */ }
     }
     s.show(title, stepper(ui, 2),
-      ui.el('p', { class: 'xfer-text' }, tr('This Wi-Fi has no internet, so finish with a QR code: on the sending device, tap '), ui.el('b', {}, tr('Scan its code')), tr(' and point it at this code.')),
+      ui.el('p', { class: 'xfer-text' }, tr('Couldn\'t finish with the short code, so finish with a QR code: on the sending device, tap '), ui.el('b', {}, tr('Scan its code')), tr(' and point it at this code.')),
       await codeView(ui, s.link.code),
       status(ui, tr('Waiting for the other device…')),
       ui.el('div', { class: 'row' }, cancelBtn(ui, s)));

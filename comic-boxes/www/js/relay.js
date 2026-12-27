@@ -16,10 +16,11 @@
 // To use your own MQTT broker instead, set localStorage 'cb.relay' to its wss:// address.
 import { tr } from './i18n.js';
 
-const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // no 0/O, 1/I/L: easy to read and type
 const CODE_LENGTH = 6;
-const CONNECT_TIME = 8000;
+const CONNECT_TIME = 10000;
+const ANSWER_TIME = 15000; // how long to keep asking the other device
 const RETRY = 2000;
 
 function brokers() {
@@ -82,7 +83,13 @@ async function unseal(key, text) {
   } catch { return null; }
 }
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// Calls send() every couple of seconds until done() is true or it has taken too long.
+async function repeat(send, done) {
+  for (let t = 0; t < ANSWER_TIME && !done(); t += 200) {
+    if (t % RETRY === 0) await send();
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
 
 // ---------- the smallest part of MQTT 3.1.1 that pairing needs ----------
 const text = (s) => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
@@ -208,10 +215,7 @@ export async function fetchOffer(code) {
     throw new Error(tr('Couldn\'t reach the internet to look up that code. If this Wi-Fi has no internet, scan the QR code on the other device instead.'));
   }
   try {
-    for (let i = 0; i < 50 && !details; i++) {
-      if (i % (RETRY / 200) === 0) await line.send({ kind: 'ask' });
-      await wait(200);
-    }
+    await repeat(() => line.send({ kind: 'ask' }), () => details);
   } finally { line.close(); }
   if (!details) throw new Error(tr('No device is waiting with that code. Check the code, and that the other device still shows it.'));
   return details;
@@ -222,10 +226,7 @@ export async function answer(code, details) {
   let got = false;
   const line = await meet(code, 'receiver', 'sender', (m) => { if (m.kind === 'got') got = true; });
   try {
-    for (let i = 0; i < 50 && !got; i++) {
-      if (i % (RETRY / 200) === 0) await line.send({ kind: 'answer', details });
-      await wait(200);
-    }
+    await repeat(() => line.send({ kind: 'answer', details }), () => got);
   } finally { line.close(); }
   if (!got) throw new Error('no reply');
 }

@@ -56,7 +56,7 @@ comic-boxes/
     ├── js/share.js         ← Send to / receive from another device: the screens
     ├── js/transfer.js      ← …the Wi-Fi-only connection and what gets sent
     ├── js/qr.js            ← …QR codes for pairing the two devices
-    ├── js/relay.js         ← …short codes for pairing (encrypted, via ntfy.sh)
+    ├── js/relay.js         ← …short codes for pairing (encrypted, via public MQTT brokers)
     ├── js/backup.js        ← backups: saving and restoring the whole library
     ├── fonts/              ← Barlow Condensed + Permanent Marker (free licenses included)
     ├── vendor/             ← JSZip, libarchive.js (RAR/7z/tar), pdf.js (PDF), with licenses
@@ -423,12 +423,14 @@ duplicated, and issues the receiver already has are skipped, so if a transfer st
 just send it again. The guide is also in the app under **Settings → Sending comics**.
 
 **How the short code works:** browsers can't find each other on a Wi-Fi network by themselves,
-so the two devices meet once on a free public message relay ([ntfy.sh](https://ntfy.sh)) to swap
-connection details: about 2 KB, encrypted with a key made from the code, so the relay only sees
-scrambled text. The comics never go through it. Android phones on mobile data are stopped before
-the relay is contacted; iPhones don't tell web apps whether they're on Wi-Fi, so on an iPhone
-those 2 KB could use mobile data if it isn't on Wi-Fi. To use your own ntfy server, run
-`localStorage.setItem('cb.relay', 'https://your-server')` in the browser console.
+so the two devices meet for a moment on two free public message brokers
+([EMQX](https://www.emqx.com/en/mqtt/public-mqtt5-broker) and
+[HiveMQ](https://www.hivemq.com/mqtt/public-mqtt-broker/)) to swap connection details: about 2 KB,
+encrypted with a key made from the code, so the brokers only see scrambled text. One of the two
+working is enough. The comics never go through them. Android phones on mobile data are stopped
+before the brokers are contacted; iPhones don't tell web apps whether they're on Wi-Fi, so on an
+iPhone those 2 KB could use mobile data if it isn't on Wi-Fi. To use your own MQTT broker, run
+`localStorage.setItem('cb.relay', 'wss://your-server/mqtt')` in the browser console.
 
 **No internet on the Wi-Fi?** It still works: scan the QR code, then on the sending device tap
 **Scan its code** and scan the code the receiver shows back. Nothing uses the internet that way.
