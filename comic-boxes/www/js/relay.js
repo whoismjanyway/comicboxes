@@ -1,23 +1,33 @@
 // Pairing two devices with a short code like "K7P 4QX".
 //
-// Browsers can't find each other on a Wi-Fi network by themselves, so the two devices meet once
-// on a free public message relay (ntfy.sh) to swap their connection details (about 1 KB each way).
-// Those details are encrypted with a key made from the code, and the place they're posted is also
-// made from the code, so the relay only ever sees scrambled text. The comics themselves never go
-// through the relay: they go straight between the devices over Wi-Fi (see transfer.js).
+// Browsers can't find each other on a Wi-Fi network by themselves, so the two devices meet for a
+// moment on free public message brokers (MQTT) to swap their connection details (about 1 KB each
+// way). Those details are encrypted with a key made from the code, and the place they're posted is
+// also made from the code, so the brokers only ever see scrambled text, and they don't keep it.
+// The comics themselves never go through them: they go straight between the devices over Wi-Fi
+// (see transfer.js).
 //
-// If the relay can't be reached (no internet on the Wi-Fi), the screens fall back to scanning
-// QR codes both ways, which needs no internet at all.
+// Every broker in the list is used at the same time, so pairing works while any one of them does.
+// (Until version 2.9 this used ntfy.sh, which now refuses messages sent from other websites.)
 //
-// To use your own ntfy server instead, set localStorage 'cb.relay' to its address.
+// If none can be reached (no internet on the Wi-Fi), the screens fall back to scanning QR codes
+// both ways, which needs no internet at all.
+//
+// To use your own MQTT broker instead, set localStorage 'cb.relay' to its wss:// address.
 import { tr } from './i18n.js';
 
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // no 0/O, 1/I/L: easy to read and type
 const CODE_LENGTH = 6;
-const MAX_AGE = 15 * 60; // seconds a code stays usable
+const CONNECT_TIME = 8000;
+const RETRY = 2000;
 
-export function relayBase() {
-  try { return (localStorage.getItem('cb.relay') || 'https://ntfy.sh').replace(/\/+$/, ''); } catch { return 'https://ntfy.sh'; }
+function brokers() {
+  try {
+    const own = localStorage.getItem('cb.relay');
+    if (own && /^wss?:/.test(own)) return [own];
+  } catch { /* storage is off */ }
+  return BROKERS;
 }
 
 export function newCode() {
@@ -42,7 +52,7 @@ const enc = new TextEncoder();
 const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
 
-// The relay topic and encryption key for a code. Slow on purpose, so codes can't be tried quickly.
+// The topic and encryption key for a code. Slow on purpose, so codes can't be tried quickly.
 const derived = new Map();
 async function secrets(code) {
   if (!derived.has(code)) {
@@ -72,102 +82,150 @@ async function unseal(key, text) {
   } catch { return null; }
 }
 
-async function withTimeout(ms, fn) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), ms);
-  try { return await fn(ctl.signal); } finally { clearTimeout(t); }
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- the smallest part of MQTT 3.1.1 that pairing needs ----------
+const text = (s) => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+function packet(type, body) {
+  const size = [];
+  let n = body.length;
+  do { size.push((n % 128) | (n > 127 ? 128 : 0)); n = Math.floor(n / 128); } while (n);
+  return new Uint8Array([type, ...size, ...body]);
 }
 
-// A plain-text POST, so the browser doesn't need to ask the relay for permission first.
-async function publish(topic, body) {
-  const res = await withTimeout(8000, (signal) => fetch(`${relayBase()}/${topic}`, { method: 'POST', body, signal, cache: 'no-store' }));
-  if (!res.ok) throw new Error(`relay ${res.status}`);
-}
-
-async function poll(topic) {
-  const res = await withTimeout(8000, (signal) => fetch(`${relayBase()}/${topic}/json?poll=1&since=${MAX_AGE}s`, { signal, cache: 'no-store' }));
-  if (!res.ok) throw new Error(`relay ${res.status}`);
-  return (await res.text()).split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
-    .filter((m) => m && m.event === 'message' && typeof m.message === 'string');
-}
-
-// Keeps one connection open and calls onMessage(text) for each new message, reconnecting if it
-// drops, until stop() is called.
-function listen(topic, since, onMessage) {
-  let stopped = false;
-  let ctl = null;
-  (async () => {
-    let tries = 0;
-    while (!stopped && tries < 40) {
-      ctl = new AbortController();
-      try {
-        const res = await fetch(`${relayBase()}/${topic}/json?since=${since}`, { signal: ctl.signal, cache: 'no-store' });
-        if (!res.ok || !res.body) throw new Error(`relay ${res.status}`);
-        tries = 0;
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done || stopped) break;
-          buf += dec.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, nl);
-            buf = buf.slice(nl + 1);
-            try {
-              const m = JSON.parse(line);
-              if (m.event === 'message' && typeof m.message === 'string') { since = m.id || since; onMessage(m.message); }
-            } catch { /* not a message line */ }
-          }
-        }
-      } catch { /* dropped or offline: try again */ }
-      if (stopped) break;
-      tries++;
-      await new Promise((r) => setTimeout(r, 3000));
+// Takes whole packets off the front of `buf`, calling onPacket(type, body). Returns what's left.
+function unpack(buf, onPacket) {
+  for (;;) {
+    let size = 0;
+    let at = 1;
+    for (;; at++) {
+      if (at >= buf.length) return buf;
+      if (at > 4) throw new Error('bad packet');
+      size += (buf[at] & 127) * 128 ** (at - 1);
+      if (!(buf[at] & 128)) break;
     }
-  })();
-  return () => { stopped = true; try { ctl?.abort(); } catch { /* fine */ } };
+    const end = at + 1 + size;
+    if (buf.length < end) return buf;
+    onPacket(buf[0] >> 4, buf.subarray(at + 1, end));
+    buf = buf.slice(end);
+  }
+}
+
+// One connection to one broker, listening to one topic. `ready` settles when it's listening.
+function connect(url, topic, onMessage, onClose) {
+  const ws = new WebSocket(url, 'mqtt');
+  ws.binaryType = 'arraybuffer';
+  let ping;
+  let timer;
+  const ready = new Promise((resolve, reject) => {
+    timer = setTimeout(() => { reject(new Error('timeout')); ws.close(); }, CONNECT_TIME);
+    ws.onopen = () => ws.send(packet(0x10, [...text('MQTT'), 4, 2, 0, 60, ...text(`cbx${crypto.getRandomValues(new Uint32Array(2)).join('')}`.slice(0, 23))]));
+    ws.onclose = () => { clearTimeout(timer); clearInterval(ping); reject(new Error('closed')); onClose?.(); };
+    let buf = new Uint8Array(0);
+    ws.onmessage = (e) => {
+      const more = new Uint8Array(e.data);
+      const all = new Uint8Array(buf.length + more.length);
+      all.set(buf);
+      all.set(more, buf.length);
+      try {
+        buf = unpack(all, (type, body) => {
+          if (type === 2) { // connected, or refused
+            if (body[1] !== 0) { ws.close(); return; }
+            ws.send(packet(0x82, [0, 1, ...text(topic), 0]));
+          } else if (type === 9) { // listening, or refused
+            if (body[2] > 2) { ws.close(); return; }
+            clearTimeout(timer);
+            ping = setInterval(() => ws.send(packet(0xc0, [])), 30000);
+            resolve();
+          } else if (type === 3) {
+            onMessage(new TextDecoder().decode(body.subarray(2 + body[0] * 256 + body[1])));
+          }
+        });
+      } catch { ws.close(); }
+    };
+  });
+  ready.catch(() => {}); // whoever needs it waits for it; the rest may ignore it
+  return {
+    ready,
+    send(to, message) { if (ws.readyState === WebSocket.OPEN) ws.send(packet(0x30, [...text(to), ...enc.encode(message)])); },
+    close() { ws.close(); },
+  };
+}
+
+// Listens on every broker and reconnects any that drop. Rejects if none can be reached.
+// onMessage gets each opened message; send(obj) goes out on every broker that's connected.
+async function meet(code, listenTo, sendTo, onMessage) {
+  const { topic, key } = await secrets(code);
+  const lines = new Map();
+  let closed = false;
+  const open = (url) => {
+    const line = connect(url, `${topic}/${listenTo}`, async (sealed) => {
+      const m = await unseal(key, sealed);
+      if (m && !closed) onMessage(m);
+    }, () => { if (!closed) setTimeout(() => { if (!closed) open(url); }, 3000); });
+    lines.set(url, line);
+    return line.ready;
+  };
+  const close = () => { closed = true; for (const l of lines.values()) l.close(); };
+  try { await Promise.any(brokers().map(open)); } catch (e) { close(); throw e; }
+  return {
+    close,
+    async send(obj) {
+      const sealed = await seal(key, obj);
+      for (const l of lines.values()) l.send(`${topic}/${sendTo}`, sealed);
+    },
+  };
 }
 
 // ---------- the two sides ----------
-// Sender: posts its connection details under the code and waits for the reply.
-// Returns { stop } or throws if the relay can't be reached. onAnswer(details) is called once.
+// Nothing is left waiting on the brokers. The receiver asks until the sender, which is listening
+// while its code is on screen, gives its details; then it answers until the sender says it got it.
+
+// Sender: waits under the code for the other device. Returns { stop }, or throws if no broker can
+// be reached. onAnswer(details) is called once.
 export async function offer(code, details, onAnswer) {
-  const { topic, key } = await secrets(code);
-  const since = Math.floor(Date.now() / 1000) - 5;
-  await publish(`${topic}o`, await seal(key, { kind: 'offer', time: Date.now(), details }));
   let answered = false;
-  const stop = listen(`${topic}a`, since, async (text) => {
+  let line = null;
+  line = await meet(code, 'sender', 'receiver', (m) => {
+    if (m.kind === 'ask' && !answered) line?.send({ kind: 'offer', details });
+    if (m.kind !== 'answer' || typeof m.details !== 'string') return;
+    line?.send({ kind: 'got' });
     if (answered) return;
-    const m = await unseal(key, text);
-    if (!m || m.kind !== 'answer' || typeof m.details !== 'string') return;
     answered = true;
-    stop();
     onAnswer(m.details);
   });
-  return { stop };
+  // Once answered, stay a little longer in case the other device missed the "got".
+  return { stop: () => (answered ? setTimeout(line.close, 6000) : line.close()) };
 }
 
-// Receiver: fetches the sender's details for a typed code. Throws a friendly error if there are none.
+// Receiver: gets the sender's details for a typed code. Throws a friendly error if there are none.
 export async function fetchOffer(code) {
-  const { topic, key } = await secrets(code);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let msgs;
-    try { msgs = await poll(`${topic}o`); } catch {
-      throw new Error(tr('Couldn\'t reach the internet to look up that code. If this Wi-Fi has no internet, scan the QR code on the other device instead.'));
-    }
-    for (const m of msgs.reverse()) {
-      const o = await unseal(key, m.message);
-      if (o && o.kind === 'offer' && typeof o.details === 'string' && Date.now() - o.time < MAX_AGE * 1000) return o.details;
-    }
-    await new Promise((r) => setTimeout(r, 2000));
+  let details = null;
+  let line;
+  try {
+    line = await meet(code, 'receiver', 'sender', (m) => { if (m.kind === 'offer' && typeof m.details === 'string') details = m.details; });
+  } catch {
+    throw new Error(tr('Couldn\'t reach the internet to look up that code. If this Wi-Fi has no internet, scan the QR code on the other device instead.'));
   }
-  throw new Error(tr('No device is waiting with that code. Check the code, and that the other device still shows it.'));
+  try {
+    for (let i = 0; i < 50 && !details; i++) {
+      if (i % (RETRY / 200) === 0) await line.send({ kind: 'ask' });
+      await wait(200);
+    }
+  } finally { line.close(); }
+  if (!details) throw new Error(tr('No device is waiting with that code. Check the code, and that the other device still shows it.'));
+  return details;
 }
 
-// Receiver: sends its reply. Throws if the relay can't be reached.
+// Receiver: sends its reply. Throws if it couldn't be delivered.
 export async function answer(code, details) {
-  const { topic, key } = await secrets(code);
-  await publish(`${topic}a`, await seal(key, { kind: 'answer', time: Date.now(), details }));
+  let got = false;
+  const line = await meet(code, 'receiver', 'sender', (m) => { if (m.kind === 'got') got = true; });
+  try {
+    for (let i = 0; i < 50 && !got; i++) {
+      if (i % (RETRY / 200) === 0) await line.send({ kind: 'answer', details });
+      await wait(200);
+    }
+  } finally { line.close(); }
+  if (!got) throw new Error('no reply');
 }
